@@ -1,0 +1,14 @@
+# This file was generated using idf.py save-defconfig. It can be edited manually.
+# Espressif IoT Development Framework (ESP-IDF) 5.5.0 Project Minimal Configuration
+#
+CONFIG_PARTITION_TABLE_OFFSET=0xa000
+# XIAO ESP32S3 has 8 MB of flash; the IDF default assumes 2 MB.
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+# The XIAO has no USB-UART bridge -- its USB-C port is the chip's own USB peripheral.
+# Upstream uses CONFIG_ESP_CONSOLE_UART_CUSTOM, which routes the console to GPIO43/44
+# (the D6/D7 header pads), not to USB-C. Baud rate is meaningless over USB CDC.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=128
+CONFIG_ESP_WIFI_CSI_ENABLED=y
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
