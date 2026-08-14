@@ -1,9 +1,13 @@
-# Firmware notes — `csi_send_tx` and `csi_recv_rx`
+# Firmware notes — `csi_send_tx`, `csi_recv_rx` and `csi_recv_slave`
 
-Background reading for the two firmware projects under `wifi_motion/firmware/`. Everything here
-used to live as long comment blocks inside the two `main/app_main.c` files; it was moved out so the
-source stays readable. The code now carries only brief function-level comments and short warnings
-that point back here.
+Background reading for the firmware projects under `wifi_motion/firmware/`. Everything here used to
+live as long comment blocks inside the `main/app_main.c` files; it was moved out so the source stays
+readable. The code now carries only brief function-level comments and short warnings that point back
+here.
+
+Sections 1–10 cover the transmitter and the raw-CSI receiver (`csi_recv_rx`). [§11](#11-the-on-device-detector-csi_recv_slave)
+covers `csi_recv_slave`, the on-device detector that is the actual pipeline — everything learned from
+running it on hardware lives there.
 
 - Plan and overall design: [`PLAN.md`](PLAN.md)
 - Task checklist and current status: [`../TASKS.md`](../TASKS.md)
@@ -81,7 +85,7 @@ the boards stop hearing each other with no error message on either side.
 | `CONFIG_WIFI_BANDWIDTH` | `WIFI_BW_HT40` | HT40 = a 40 MHz channel (two 20 MHz channels bonded). Wider channel → more subcarriers → more detail per fingerprint. |
 | `CONFIG_ESP_NOW_PHYMODE` | `WIFI_PHY_MODE_HT40` | Matches the bandwidth above. |
 | `CONFIG_ESP_NOW_RATE` | `WIFI_PHY_RATE_MCS0_LGI` | The slowest, most robust 802.11n rate (Long Guard Interval). See below. |
-| `CONFIG_SEND_FREQUENCY` | 20 (TX only) | Down from upstream's 100 — see [§7](#7-why-20-hz). |
+| `CONFIG_SEND_FREQUENCY` | 100 (TX only) | Upstream's value. Below ~33 Hz `esp-radar` discards every detection window and produces no verdicts at all — see [§7](#why-100-hz--and-why-20-hz-was-tried-and-abandoned). |
 | `CONFIG_FORCE_GAIN` | 0 (RX only) | See [§6](#6-gain-compensation-rx). |
 
 **Why the slowest rate?** Slow is good here. A robust rate decodes reliably at long range, and the
@@ -249,7 +253,7 @@ transmitter put in its packet. It sits at a fixed offset inside the frame body: 
 first 15 bytes, and the user payload begins right after. It is printed as the `id` column and is the
 only way the Pi can tell a dropped packet from a slow one — gaps in the sequence mean loss.
 
-The transmitter's `count` is a `uint32_t` and wraps to 0 after ~2.7 years at 20 Hz; gap detection on
+The transmitter's `count` is a `uint32_t` and wraps to 0 after ~1.4 years at 100 Hz; gap detection on
 the Pi has to tolerate that wrap.
 
 ### Two rules, learned the hard way
@@ -315,8 +319,9 @@ amplifier) and **FFT gain** (digital scaling applied during the radio's Fourier 
 | 100 | Snapshot that as the baseline. If `CONFIG_FORCE_GAIN` were 1, also freeze the hardware at those values. |
 | every frame | Compute `compensate_gain` relative to the baseline and apply it to every CSI byte before printing. |
 
-So the first ~5 seconds of a capture (100 frames at 20 Hz) are warm-up. **Do not start a calibration
-recording in that window.**
+So the first ~1 second of a capture (100 frames at 100 Hz) is warm-up. **Do not start a calibration
+recording in that window** — this is one of the reasons `csi_recv_slave` arms a lead-in countdown
+instead of training immediately on boot (see [§11](#11-the-on-device-detector-csi_recv_slave)).
 
 `compensate_gain` is a plain multiplier; 1.0 means unchanged. What reaches the Pi is already
 gain-corrected.
@@ -368,21 +373,48 @@ handle both.
 In the array-printing loops, the first element is printed separately (`"[a` then `,b` `,c` … then
 `]"`) purely so the commas land in the right places without a trailing comma.
 
-### Why 20 Hz
+### Why 100 Hz — and why 20 Hz was tried and abandoned
 
-At HT40/MCS0 the CSI array is a few hundred bytes, so each line is over a kilobyte of ASCII. That
-length times the frame rate is what limits how many transmitters the USB link can carry:
+The rate was briefly dropped to 20 Hz on a bandwidth argument, then put back. Both halves are worth
+recording, because the bandwidth limit is real but applies to a path we no longer use.
+
+**The bandwidth argument, which is still true for the raw CSV path.** At HT40/MCS0 the CSI array is a
+few hundred bytes, so each line is over a kilobyte of ASCII:
 
 - 100 Hz × 2 TX = 200 packets/s ≈ **260 KB/s** → drops bytes.
 - 20 Hz × 2 TX = 40 packets/s ≈ **52 KB/s** → comfortable.
 
-Human motion is slow, so 20 samples/sec per link is plenty. See the bandwidth section of
-[`PLAN.md`](PLAN.md) for the full argument.
+That still holds for `csi_recv_rx`, the diagnostic build. **If you reflash the receiver with
+`csi_recv_rx` while two transmitters are running at 100 Hz, expect dropped bytes** — power one
+transmitter down, or accept the loss.
 
-The TX pacing (`usleep(1000 * 1000 / CONFIG_SEND_FREQUENCY)`) is deliberately simple rather than
+**Why it does not apply to `csi_recv_slave`.** That build sends two floats and two booleans per link
+at 10 Hz, roughly 2.5 KB/s, about 100× under the old load. Serial bandwidth stopped being a
+constraint the moment detection moved on-device.
+
+**Why 20 Hz actually breaks detection.** `esp-radar` treats `csi_recv_interval` (default 10 ms) as a
+*declared* rate, not a decimator — nothing throttles incoming frames, and the value only sizes the
+detection window (`esp_radar.c`, `esp_radar_start`):
+
+```
+handle_window = (csi_handle_time / csi_recv_interval) * 2 = (200 / 10) * 2 = 40
+```
+
+A window is released to the detector when `spent_time >= csi_handle_time * 2` (400 ms) or
+`window >= handle_window / 2` (20 frames) — but is then **discarded** if `window < handle_window / 3`
+(13 frames). At 20 Hz, 400 ms of data is 8 frames. 8 < 13, so every window is thrown away and the
+radar callback never fires: `wander` and `jitter` stay at 0.0 forever and calibration collects
+nothing. The floor is ~33 Hz to clear the size check at all, ~50 Hz to hit the clean path.
+
+Separately, `strict_ts_limit` is `csi_handle_time / 2` = 100 ms, so at 20 Hz a *single* dropped frame
+opens a 100 ms gap that clears the window outright.
+
+**If the rate ever has to come down**, `csi_recv_interval` must come up to match — 50 Hz pairs with
+`csi_config.csi_recv_interval = 20`. Changing one without the other reproduces the failure above.
+
+**TX pacing** (`usleep(1000 * 1000 / CONFIG_SEND_FREQUENCY)`) is deliberately simple rather than
 accurate: the delay does not subtract the time `esp_now_send()` took, so the real rate is a hair
-under 20 Hz and drifts slightly. That is fine — the Pi timestamps frames using the receiver's
-hardware clock (`local_timestamp`), never by assuming a perfect 50 ms spacing.
+under 100 Hz and drifts slightly. That is fine — nothing assumes perfectly even spacing.
 
 ---
 
@@ -445,3 +477,96 @@ The XIAO has no USB-UART bridge, so the receiver's console must be
 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y` (see its `sdkconfig.defaults`), not the upstream
 `CONFIG_ESP_CONSOLE_UART_CUSTOM`, which targets GPIO43/44 — the D6/D7 pads. Baud rate is meaningless
 over USB CDC, even though the host tools all hardcode 921600.
+
+---
+
+## 11. The on-device detector (`csi_recv_slave`)
+
+Verified on hardware 2026-08-13: two transmitters, one receiver, per-link presence and motion. This
+section is what that cost to get working, since almost none of it is obvious from the API.
+
+### Multi-peer wiring
+
+Three pieces, all required together:
+
+- `esp_radar_new_peer(mac, &handle)` once per transmitter, called after `esp_radar_init()` and
+  **before** `esp_radar_start()` — start allocates ring buffers for every peer it finds.
+- `dec_config.wifi_radar_cb_ex` instead of `wifi_radar_cb`. Only the `_ex` form carries the source
+  MAC, and without it there is no way to tell two links apart.
+- `csi_config.filter_mac` left at its broadcast default. Setting it selects a *single* transmitter,
+  which is the opposite of what multiple links need.
+
+`esp_radar_init()` always creates a default peer from `filter_mac`, so leaving it broadcast leaves a
+**catch-all peer** registered. Consequences worth knowing:
+
+- It cannot be removed — `esp_radar_del_peer()` explicitly refuses the default peer.
+- Exact-match peers win over it (`esp_radar_select_peer`), so it never steals a real link's frames.
+- It *does* absorb every other frame on the channel, running a full detection pipeline over ambient
+  Wi-Fi. That is the source of the `Timestamp delta out of range` chatter in normal operation —
+  irregular ambient arrivals, not a problem with your links.
+- `wifi_radar_cb_ex` fires for it too, so the callback **must** drop MACs it does not recognise.
+
+Registering peers is also what takes the component off its legacy path: `esp_radar_select_peer` keeps
+the old single-MAC filtering behaviour while `peer_count == 1`.
+
+**Debugging tip.** `First frame detected (peer=...)` names the peer. If that only ever prints
+`ff:ff:ff:ff:ff:ff`, your MAC table does not match what the transmitters are sending — check each
+board's boot line rather than guessing.
+
+### Calibration: the lead-in, and why the thresholds go wrong without it
+
+`esp_radar_train_stop_ex()` returns two thresholds, derived very differently:
+
+| Threshold | Source | Behaviour |
+|---|---|---|
+| `wander_threshold` | `none_wander_sum / none_wander_count` | A **mean**. Well behaved. |
+| `jitter_threshold` | `cal->static_wander` | A **running maximum**. Only ever increases. |
+
+The ratchet is the problem. Any disturbance during training raises `jitter_threshold` permanently,
+and calibration starting the instant you press the button means it records you walking out. Observed
+results: 0.350 and then 0.091, against a link that actually sits at 0.004–0.012. With
+`jitter_sensitivity` at 0.20 the motion test is `jitter * 0.20 > threshold`, so `moving` was
+arithmetically unreachable and read 0 forever.
+
+Hence the three-phase pass — `CALIB_IDLE` → `CALIB_LEADIN` → `CALIB_TRAINING`. The lead-in exits on
+**two** conditions, not just a timer: the countdown finishing *and* `all_links_alive()`. A bare timer
+still starts training into a dead link on a cold boot, where the first CSI frame does not arrive for
+~600 ms and gain compensation does not baseline until ~1200 ms. Capped at `CALIB_LEADIN_MAX_SECONDS`
+so one dead transmitter delays calibration rather than blocking it, and says so when it does.
+
+After the lead-in, `moving` toggled correctly for the first time.
+
+### `wander` is not restorable from NVS
+
+The single most surprising limitation. `wander` is computed as the minimum distance from the current
+waveform to up to 10 **reference waveforms recorded during training** (`csi_detection_compute_wander`).
+Those references live in `peer->cal`, which is allocated *only* inside `esp_radar_train_start_ex()`
+and is never persisted.
+
+So on any boot that restores thresholds from NVS and skips calibration, `peer->cal` is `NULL`,
+`csi_detection_compute_wander` is never reached, and **`wander` reads exactly 0.000000 forever**.
+Presence silently degrades to jitter-only.
+
+This failure is invisible from the outside: the boot banner prints valid thresholds with no warning,
+both links report `alive:1`, `PRESENCE:` lines keep flowing at 10 Hz, and `present` still toggles.
+The only symptom is a `wander` of exactly zero.
+
+Practical consequences:
+
+- Press **BOOT** after every reboot, or make calibration unconditional. There is no third option that
+  keeps `wander`.
+- Anything that resets the board triggers it — including a host opening the serial port, since
+  DTR/RTS assertion on USB Serial/JTAG can reset the chip.
+- `"t"` in the JSON is `esp_timer_get_time()` and restarts near zero on boot, so **`t` going
+  backwards is a reliable reboot detector** for the host.
+
+### Two more things to know
+
+**`RADAR_WINDOW_LEN` is in radar updates, not packets.** The radar callback fires once per window
+flush — `window_start_seq += window / 2`, so roughly every 10 frames, about 10 Hz at a 100 Hz
+transmit rate. A 25-slot smoothing window is therefore ~2.5 s, not the ~1.25 s a per-packet reading
+would suggest. It is set to 10 (~1 s).
+
+**The `*_sensitivity` multipliers read backwards.** The test is `value * sensitivity > threshold`, so
+`0.20` means "trigger at 5× the calibrated baseline" and a *larger* sensitivity makes the link *less*
+sensitive. Worth inverting before anyone tunes them.

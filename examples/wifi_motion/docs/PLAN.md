@@ -37,10 +37,10 @@ of the previous plan, not a requirement.
 ```
    ┌──────────────────────── Room ────────────────────────┐
    │                                                      │
-   │   [TX1]  ──── ESP-NOW broadcast @20 Hz ────┐         │
+   │   [TX1]  ──── ESP-NOW broadcast @100 Hz ────┐         │
    │    1a:00:00:00:xx:xx                        ▼         │
    │                                          [ RX ]       │
-   │   [TX2]  ──── ESP-NOW broadcast @20 Hz ────┘         │
+   │   [TX2]  ──── ESP-NOW broadcast @100 Hz ────┘         │
    │    1a:00:00:00:yy:yy         esp-radar, one peer      │
    │                              per TX MAC, own          │
    │                              calibration each         │
@@ -81,12 +81,22 @@ reflash. The Pi is also where peat will live, since peat-mesh is Rust and needs 
 
 ### Packet rate
 
-Serial bandwidth is no longer the constraint — the receiver now sends two floats and two booleans
-per link instead of 1.3 KB of CSV per packet, so the link runs about 50× under its old load. The
-20 Hz transmit rate stays for now because it is already flashed and working, **but it is no longer
-forced by bandwidth**. `esp-radar`'s defaults (`csi_recv_interval` 10 ms, `csi_handle_time` 200 ms,
-`dec_window_size` 4) were tuned around a ~100 Hz sender, so if the verdict turns out sluggish or
-noisy, raising the TX rate is now free and is the first thing to try.
+**Settled at 100 Hz — 20 Hz was tried on hardware and does not work.** Serial bandwidth stopped being
+the constraint once detection moved on-device: the receiver sends two floats and two booleans per link
+at 10 Hz instead of 1.3 KB of CSV per packet, roughly 100× under the old load.
+
+20 Hz then turned out to be actively broken, not merely suboptimal. `esp-radar` treats
+`csi_recv_interval` as a declared rate rather than a decimator, and its window-release logic discards
+any window holding fewer than `handle_window / 3` frames. At the defaults that is 13 frames inside
+400 ms — about 33 Hz — and 20 Hz supplies 8. Every window was discarded, the radar callback never
+fired, and both metrics read 0.0 with calibration collecting nothing. Full arithmetic in
+[`FIRMWARE_NOTES.md` §7](FIRMWARE_NOTES.md#why-100-hz--and-why-20-hz-was-tried-and-abandoned).
+
+If the rate ever has to come down, `csi_recv_interval` must come up to match (50 Hz ↔ 20 ms).
+Changing one without the other reproduces the failure.
+
+One consequence to remember: the old bandwidth argument still applies to `csi_recv_rx`, the raw-CSV
+diagnostic build. Two transmitters at 100 Hz will overrun it.
 
 ---
 
@@ -223,10 +233,14 @@ Phase 5 is the location work. Phase 6 is peat, from 2026-08-17 with the incoming
 Kept for reference and as the diagnostic path. Both example projects were copied into `firmware/`,
 the per-packet gain log was moved from `ESP_LOGI` to `ESP_LOGD` (it was corrupting the CSV stream),
 the console was switched to USB Serial/JTAG for the XIAO, flash size set to 8 MB, and the TX rate
-dropped to 20 Hz. A real capture was validated by hand: 25 columns, `len` 384 matching the array
-length, and the subcarrier occupancy matching spec (see Appendix B).
+dropped to 20 Hz — later reverted to 100 Hz, which the detector requires; see Packet rate. A real
+capture was validated by hand: 25 columns, `len` 384 matching the array length, and the subcarrier
+occupancy matching spec (see Appendix B).
 
-### Phase 2 — Presence on-device, one TX
+Note `csi_recv_rx` still filters on the fixed `1a:00:00:00:00:00`, which no transmitter uses since
+Phase 3 gave each board its own MAC. Point its filter at whichever board you are diagnosing.
+
+### Phase 2 — Presence on-device, one TX ✅ done 2026-08-13
 
 Create `firmware/csi_recv_slave`. Base it on
 `XIAO_esp-csi/examples/room_presence_detection/recv_slave` — 540 lines with working `esp-radar`
@@ -248,9 +262,14 @@ protocol.
 **Done when:** with the room empty the verdict reads clear, and walking in front of the link flips it
 within about a second. Verified by eye on `idf.py monitor`.
 
-### Phase 3 — Two transmitters, multi-peer
+### Phase 3 — Two transmitters, multi-peer ✅ done 2026-08-13
 
-This is the risk gate. **Do it as soon as one link works, before building anything else on top.**
+This was the risk gate, and it passed: `esp_radar_new_peer()` + `wifi_radar_cb_ex` work as
+documented. Two peers reported distinct MACs, RSSI ~10 dB apart, and independently moving
+`wander`/`jitter`. The contingency topology was not needed. Two things the plan below did not
+anticipate — `filter_mac` must be left broadcast, which leaves an unremovable catch-all peer, and
+calibration needs a lead-in countdown or the ratcheted `jitter_threshold` comes out unusable. Both
+written up in [`FIRMWARE_NOTES.md` §11](FIRMWARE_NOTES.md#11-the-on-device-detector-csi_recv_slave).
 
 - In `csi_send_tx`, derive the TX MAC from the board's own factory MAC so one binary serves both
   boards, and log it at boot:
@@ -343,10 +362,12 @@ spike questions before writing any integration code.
 
 | Risk | Symptom | Response |
 |---|---|---|
-| `esp_radar_new_peer` does not work as documented | Only one link ever reports, or MAC is wrong in `wifi_radar_cb_ex` | Contingency topology: 1 TX + 2 RX, both on USB. Phase 3 exists to find this early |
-| Boards too close together | Thresholds near noise floor; everything reads present, or nothing does | Separate the boards, recalibrate. Current RSSI −23 dBm is too hot |
-| Detection is a black box | Verdicts look wrong and there is nothing to inspect | Reflash `csi_recv_rx` and use `csi_viewer.html` |
-| esp-radar defaults tuned for ~100 Hz | Verdict sluggish or noisy at 20 Hz | Raise TX rate — serial bandwidth is no longer a constraint |
+| ~~`esp_radar_new_peer` does not work as documented~~ | — | **Retired 2026-08-13.** Verified on hardware: two peers, distinct MACs, ~10 dB RSSI apart, independently moving metrics. Contingency not needed |
+| ~~Boards too close together~~ | — | **Resolved.** Now −50 and −62 dBm. The −23 dBm bench setup was useless for calibration |
+| Detection is a black box | Verdicts look wrong and there is nothing to inspect | Reflash `csi_recv_rx` and use `csi_viewer.html` — but note it filters on the fixed `1a:00:00:00:00:00`, which no transmitter uses now, and two TX at 100 Hz will overrun it |
+| ~~esp-radar defaults tuned for ~100 Hz~~ | — | **Resolved by staying at 100 Hz.** Below ~33 Hz the detector produces nothing at all; see Packet rate |
+| `wander` unavailable after any reboot | `wander` reads exactly 0.000000 on every link while everything else looks healthy | esp-radar's training references are RAM-only and not in NVS. Press BOOT after every reboot, or make calibration unconditional. Silent failure — see `FIRMWARE_NOTES.md` §11 |
+| NVS thresholds keyed by link index, not MAC | Each link silently loads the other's thresholds | Reorder `g_tx_macs[]` or swap boards and it happens with no error. Key by MAC before relying on persistence |
 | Two transmitters colliding | Many gaps, weak RSSI, `ESP_ERR_ESPNOW_NO_MEM` on a TX | Change channel on all three boards |
 | Channel 11 busy in the office | Same as above | Same |
 | Transmitting with no antenna | Very short range, possible permanent radio damage | **Check every board, every time** |
@@ -527,9 +548,12 @@ sound; its implementation has defects worth not copying.
   wrong answer. Use a fixed-size stack buffer; the length is a compile-time constant.
 - **Bubble sort** per call, twice per packet, in a callback.
 - **The smoothing window is read before it is full.** The guard is `buff_count < 5` but the array is
-  25 long and zero-initialised, so entries 5–24 are still `0.0` for the first 25 packets, biasing the
-  trimmed mean toward zero. Self-corrects in 0.25 s at their 100 Hz — but would last **1.25 s** at
-  20 Hz. Require a full window before emitting.
+  25 long and zero-initialised, so entries 5–24 are still `0.0` for the first 25 updates, biasing the
+  trimmed mean toward zero. Require a full window before emitting.
+
+  A related trap we walked into ourselves: the window length is in **radar updates, not packets.** The
+  radar callback fires once per half window of CSI — about 10 Hz at a 100 Hz transmit rate, not 100 Hz
+  — so a 25-slot window is ~2.5 s of smoothing, not 0.25 s. Ours is now 10 (~1 s).
 - **A no-op vote loop.** `recv_slave/main/app_main.c:347` iterates `i` from 0 to 4, but the wander
   condition never references `i`, so `someone_count` is always 0 or 5 and the following `>= 1` test
   is just the single comparison. It looks like a windowed vote and is not. (The jitter branch in the

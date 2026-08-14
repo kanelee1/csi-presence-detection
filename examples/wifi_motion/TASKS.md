@@ -15,14 +15,40 @@ independent calibration per link, which is what this project needed. The old Pha
 
 ## Status
 
-Phase 1 complete. Phase 2 firmware written and **building clean** for `esp32s3`
-(`firmware/csi_recv_slave`, 745 KB, 29% free in the app partition) but **not yet verified on
-hardware** — that is the next thing to do.
+**Phases 1, 2 and 3 complete and verified on hardware (2026-08-13).** Two transmitters at 100 Hz, one
+receiver running `esp-radar` with a peer per TX, per-link presence and motion over USB as prefixed
+JSON. Walk-in test passes: room empty reads clear, walking in flips both links to present + moving,
+sitting still drops `moving` and holds `present`.
 
-**This week, to 2026-08-16:** Phases 2, 3 and 4 — presence detection working and arriving on the Pi.
-**Not** peat; that is Phase 6, from 2026-08-17, with the incoming teammate who knows it.
+**Phase 4 is next and is the week's finish line, to 2026-08-16** — the Pi reading, fusing and
+publishing. **Not** peat; that is Phase 6, from 2026-08-17, with the incoming teammate who knows it.
 
 Hardware on hand: **3 ESP32-S3 boards** → 2 TX + 1 RX. The topology is fixed by that count.
+TX MACs are `1a:00:00:00:3d:a8` (link 0) and `1a:00:00:00:3d:d4` (link 1).
+
+### Known issues, deliberately not fixed yet
+
+Ordered by how much they matter. None block Phase 4; the first one should be settled before the rig
+runs unattended.
+
+- [ ] **`wander` is dead after any reboot.** esp-radar's training reference waveforms live only in
+      RAM, so a boot that restores thresholds from NVS never allocates them and `wander` reads exactly
+      0.000000 on every link. Presence silently degrades to jitter-only — the boot banner, `alive`,
+      and the JSON stream all look perfectly healthy. Workaround is to press BOOT after every reboot;
+      the fix is unconditional calibration, or a `wander_valid` flag so the Pi can say so out loud.
+      Note a host opening the serial port can itself reset the board. See `FIRMWARE_NOTES.md` §11
+- [ ] **NVS thresholds are keyed by link index, not MAC.** Reorder `g_tx_macs[]` or swap the physical
+      boards and each link silently loads the other's thresholds, with no error
+- [ ] **`moving` needs retuning.** `jitter_sensitivity` 0.20 means "trigger at 5× baseline", which the
+      lead-in made reachable but only just. Also the `*_sensitivity` multipliers read backwards — a
+      *larger* value makes a link *less* sensitive
+- [ ] **`age` is meaningless before a link's first packet** — reports time since boot rather than a
+      sentinel. `alive:0` keeps it safe to consume, but it looks alarming in logs
+- [ ] **The catch-all peer runs a third detection pipeline** over ambient channel-11 traffic. Source
+      of the routine `Timestamp delta out of range` chatter. Unremovable via `esp_radar_del_peer()`;
+      eliminating it would mean putting link 0 back on the legacy training calls
+- [ ] **`pre-commit` has never been run** against any of this — neither `pre-commit` nor `astyle` is on
+      PATH on this machine, so astyle compliance is unverified
 
 ---
 
@@ -39,7 +65,9 @@ waveforms.
 - [x] Replace `CONFIG_ESP_CONSOLE_UART_CUSTOM` + baudrate with `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`
       (the XIAO has no USB-UART bridge; the old setting pointed at the D6/D7 pads)
 - [x] Add `CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y`
-- [x] Set `CONFIG_SEND_FREQUENCY` from 100 to 20
+- [x] ~~Set `CONFIG_SEND_FREQUENCY` from 100 to 20~~ → **reverted to 100 in Phase 2.** Below ~33 Hz
+      `esp-radar` discards every detection window and emits no verdicts at all. The bandwidth argument
+      for 20 Hz was sound but applied only to the raw-CSV path, which is no longer the pipeline
 - [x] Build and flash both boards for `esp32s3`
 - [x] Verify the stream by hand → 25 columns, `len` 384 == array length, LLTF 52/64 + HT-LTF 114/128
       non-zero (matching 802.11 spec), no log text spliced into rows. Details in `docs/PLAN.md`
@@ -89,49 +117,78 @@ calibration + NVS). Code is written and builds clean; **hardware verification is
 - [x] Structure written for `LINK_COUNT` links from the start (MAC table, `link_index_for_mac()`),
       so Phase 3 is a small change. Every line that changes is marked `PHASE 3` in the source
 - [x] Builds clean for `esp32s3` — no warnings in `app_main.c`; `esp-radar` resolves to 0.3.4
-- [ ] **Flash and verify on hardware** — the actual Phase 2 gate
-- [ ] Separate the boards first; at RSSI −23 dBm the calibration is worthless
+- [x] **Flash and verify on hardware** — the actual Phase 2 gate. Took three iterations:
+      - `CONFIG_SEND_FREQUENCY` back to 100. At 20 Hz every detection window was discarded as too
+        small (8 frames per 400 ms against a 13-frame floor), so the radar callback never fired and
+        both metrics sat at 0.0
+      - `RADAR_WINDOW_LEN` 25 → 10. It had been sized as though the radar callback fired per packet;
+        it actually fires once per half window, ~10 Hz at a 100 Hz transmit rate, so 25 samples was
+        ~2.5 s of smoothing rather than the intended ~1.25 s
+      - `wander` stayed 0 until calibration was actually run in-session — the NVS restore path skips
+        it, which is the first known issue above
+- [x] Separate the boards first; at RSSI −23 dBm the calibration is worthless → now −50 and −62 dBm
 - [ ] Run `pre-commit run --all-files` once `pre-commit` is installed — astyle compliance on the new
-      source is currently unverified (`pre-commit` is not on PATH on this machine)
+      source is currently unverified (neither `pre-commit` nor `astyle` is on PATH on this machine)
 
 **Done when:** room empty reads clear; walking in front of the link flips it within ~1 s. Verified by
-eye on `idf.py monitor`.
+eye on `idf.py monitor`. ✅
 
 ---
 
-## Phase 3 — Two transmitters, multi-peer  ⚠ risk gate
+## Phase 3 — Two transmitters, multi-peer ✅ done 2026-08-13
 
-**Do this as soon as one link works, before building anything on top of it.** The multi-peer API
-reads correctly but is not exercised anywhere in either repo — `room_presence_detection` stays on the
-legacy single-MAC path — so it is unproven in practice.
+**The gate passed.** The multi-peer API works as documented, despite not being exercised anywhere in
+either repo — `room_presence_detection` stays on the legacy single-MAC path. The contingency topology
+was not needed.
 
-- [ ] In `csi_send_tx`, derive the TX MAC from the board's own factory MAC
+- [x] In `csi_send_tx`, derive the TX MAC from the board's own factory MAC
       (`1a:00:00:00:factory[4]:factory[5]`) instead of the hardcoded `1a:00:00:00:00:00`, and log it
       at boot. One binary for both boards
-- [ ] Flash both TX boards; label each with its printed MAC
-- [ ] In `csi_recv_slave`, call `esp_radar_new_peer()` once per TX MAC (replace the `g_tx_macs[]`
+      → `esp_read_mac()` reads efuse, so it keeps returning the factory value after
+      `esp_wifi_set_mac()`. Must run before that call
+- [x] Flash both TX boards; label each with its printed MAC
+      → **read the MACs off each board's boot line rather than deriving them by hand.** A wrong table
+      cost a flash cycle: every frame went to the catch-all peer, both links read `alive:0`, and the
+      only clue was `First frame detected (peer=ff:ff:ff:ff:ff:ff)`
+- [x] In `csi_recv_slave`, call `esp_radar_new_peer()` once per TX MAC (replace the `g_tx_macs[]`
       table's single entry with the two per-board MACs, and drop `csi_config.filter_mac`)
-- [ ] Switch to `dec_config.wifi_radar_cb_ex` — it delivers the source MAC with each result, which is
+      → register after `esp_radar_init()` and before `esp_radar_start()`, which allocates ring buffers
+      for every peer it finds. Dropping `filter_mac` leaves an **unremovable catch-all peer**;
+      exact-match peers beat it, but `wifi_radar_cb_ex` fires for it, so unknown MACs must be dropped
+- [x] Switch to `dec_config.wifi_radar_cb_ex` — it delivers the source MAC with each result, which is
       what makes per-link attribution possible
-- [ ] Calibrate each peer independently via `esp_radar_train_start_ex()` / `_stop_ex()`; store
+- [x] Calibrate each peer independently via `esp_radar_train_start_ex()` / `_stop_ex()`; store
       per-peer thresholds in NVS
-- [ ] Add per-link liveness: last-packet time per peer, mark dead after ~3 s, and exclude dead links
+      → per-link failure handling: one link failing no longer discards the other's thresholds
+- [x] Add a calibration lead-in — **not in the original plan.** `jitter_threshold` comes from a running
+      maximum inside esp-radar, so training that starts the instant you press BOOT records you walking
+      out and inflates it permanently (0.350, then 0.091, against a link sitting at 0.004–0.012).
+      `moving` was arithmetically unreachable until this was fixed. Now `CALIB_IDLE` → `CALIB_LEADIN`
+      (15 s **and** all links alive, capped at 30 s) → `CALIB_TRAINING`, with `calib_phase` in the JSON
+- [x] Add per-link liveness: last-packet time per peer, mark dead after ~3 s, and exclude dead links
       from fusion rather than letting a stale verdict contribute
-- [ ] Confirm channel 11 + HT40 match across all three projects
-- [ ] Separate the boards physically before calibrating — current RSSI is −23 dBm, which is far too
-      hot; thresholds learned at that range sit near the noise floor
+- [x] Confirm channel 11 + HT40 match across all three projects
+- [x] Separate the boards physically before calibrating → now −50 and −62 dBm
 
 **Done when:** the `PRESENCE:` line carries two entries with distinct MACs, each with its own
-threshold, each responding to motion across *its* path and not the other's.
+threshold, each responding to motion across *its* path and not the other's. ✅ — verified by the ~10 dB
+RSSI split and by `wander`/`jitter` moving independently per link.
 
-**If it fails:** switch to the contingency topology in `docs/PLAN.md` — 1 TX + 2 RX, each receiver on
-the proven single-peer path, both on USB to the Pi. Same three boards. Record the reason in
-`docs/NOTES.md`; the brief explicitly asks for hardware limitations to be written down.
+~~**If it fails:** switch to the contingency topology — 1 TX + 2 RX.~~ Not needed. Retained in
+`docs/PLAN.md` in case a third transmitter ever exposes a peer-table limit.
 
 ---
 
 ## Phase 4 — The Pi receives and publishes  ← **the week's finish line**
 
+Serial protocol note: the JSON now carries **`calib_phase`** (`none` / `leadin` / `training`) alongside
+`calibrating` and `calib_remaining`, so the Pi can distinguish "waiting for you to leave" from
+"recording the baseline" rather than showing a silent 45-second gap.
+
+- [ ] **Prove the serial path before writing any code** — `picocom -b 115200 /dev/ttyACM0` over SSH.
+      The XIAO enumerates as `ttyACM`, not `ttyUSB`; the user needs to be in `dialout`. Logging with
+      `-g` plus `tail -f | grep --line-buffered PRESENCE` in a second session gives a readable live
+      view with no firmware changes
 - [ ] `pi/presence_read.py` — open the serial port, keep `PRESENCE:` lines, parse the JSON, count
       malformed lines by reason, log every update to CSV. Reuse the serial reading, Espressif-VID
       port autodetection and per-link stats from `pi/capture.py`
@@ -141,6 +198,11 @@ the proven single-peer path, both on USB to the Pi. Same three boards. Record th
 - [ ] Keep `state` small, flat and JSON-serialisable — that is what any sync layer will want, peat
       included
 - [ ] Update `pi/requirements.txt` — `pyserial` is now the only hard requirement
+- [ ] Open the port with DTR/RTS **not** asserted (`dsrdtr=False`, then clear both). On USB
+      Serial/JTAG those lines can reset the chip, and a reset silently kills `wander` — see the known
+      issues above. Watch for `t` jumping backwards; that is the reboot tell
+- [ ] Treat unprefixed lines as normal `ESP_LOGx` traffic to discard, **not** as malformed. Counting
+      them as errors makes a healthy stream look broken
 
 **Done when:** `python3 pi/detect.py --port /dev/ttyACM0 --publish console` prints a live status line
 that tracks reality for 5 minutes with essentially no malformed lines. Record the actual bad-line
@@ -225,8 +287,9 @@ part of this plan. `csi-presence.py` reimplements in Python what `esp-radar` now
   stream. Prefix data lines so logs can coexist.
 - `esp_radar_del_peer()` requires the radar to be **stopped** first.
 - `esp-radar`'s defaults (`csi_recv_interval` 10 ms, `csi_handle_time` 200 ms, `dec_window_size` 4)
-  were tuned around a ~100 Hz sender. If verdicts are sluggish at 20 Hz, raising the TX rate is now
-  free — serial bandwidth is no longer the constraint.
+  assume a ~100 Hz sender, and `csi_recv_interval` is a *declared* rate, not a decimator. Below ~33 Hz
+  every detection window is discarded and there are no verdicts at all. Stay at 100 Hz; if the rate
+  must drop, raise `csi_recv_interval` to match (50 Hz ↔ 20 ms).
 - `ESP_ERR_ESPNOW_NO_MEM` on a transmitter means the channel is congested; change channel on all
   three boards.
 - If detection looks wrong and there is nothing to inspect, reflash the receiver with `csi_recv_rx`
