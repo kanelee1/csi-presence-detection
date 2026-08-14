@@ -122,13 +122,12 @@ the checked-in configuration; regenerate it with `idf.py save-defconfig` after a
 
 ## Building
 
-Flash Tx node
 ```powershell
 
 cd firmware/<firmware filename>                     # csi_recv_rx/csi_send_tx/csi_recv_slave 
-idf.py set-target esp32s3
-idf.py build
-idf.py -p <connected port> flash monitor            # Ctrl-] exits monitor
+idf.py set-target esp32s3                           # set target board
+idf.py build                                        # build project
+idf.py -p <connected port> flash monitor            # flash board and monitor; Ctrl-] exits monitor
 ```
 
 Run `idf.py fullclean` before switching target.
