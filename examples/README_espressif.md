@@ -11,3 +11,4 @@ This directory contains multiple example projects for esp-csi. These examples ar
 - `esp-crab/master_recv`: The master receiver for the esp-crab hardware platform; responsible for acquiring and parsing Wi-Fi CIR/CSI data.
 - `esp-crab/slave_recv`: The slave receiver on the esp-crab platform, assisting the master receiver with multi-channel data collection.
 - `esp-crab/slave_send`: The transmitter on the esp-crab platform, responsible for sending packets periodically for CSI extraction by other nodes.
+- `wifi_motion`: Modified version of `get-started/csi_send` and `room_presence_detection/recv_master` aimed for AP-less architectures and multi-node transmitting to a central ESP32 to detect human presence and motion.
