@@ -11,9 +11,9 @@
  * esp_radar_*_init() calls replaced by the all-in-one esp_radar_init(), and a
  * prefixed-JSON serial protocol added for the Raspberry Pi.
  *
- * Phase 2 of wifi_motion/TASKS.md: one transmitter, legacy single-peer path.
- * Phase 3 switches to esp_radar_new_peer() + wifi_radar_cb_ex for two transmitters;
- * every place that changes is marked "PHASE 3" below.
+ * Phase 3 of wifi_motion/TASKS.md: one esp_radar_new_peer() per transmitter, results
+ * attributed by MAC through wifi_radar_cb_ex, and each link trained and thresholded
+ * independently. No legacy single-peer calls remain.
  *
  * Background -- CSI theory, the shared channel/bandwidth constants, why the console
  * must be USB Serial/JTAG, and the calibration workflow -- lives in
@@ -47,18 +47,19 @@ static const char *TAG = "csi_recv_slave";
 #define CONFIG_WIFI_CHANNEL         11
 
 /* Transmitters this receiver listens to, in link order. Link N is g_tx_macs[N].
- *
- * PHASE 3: replace this single entry with the two per-board MACs that csi_send_tx
- * prints at boot (1a:00:00:00:XX:YY, derived from each board's factory MAC). The
- * rest of the file already handles an array. */
+ * These are the MACs csi_send_tx derives from each board's factory MAC and logs at
+ * boot -- if a link never goes alive, check these against what that board printed. */
 static const uint8_t g_tx_macs[][6] = {
-    {0x1a, 0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x1a, 0x00, 0x00, 0x00, 0x3d, 0xa8},
+    {0x1a, 0x00, 0x00, 0x00, 0x3d, 0xd4}
 };
 
 #define LINK_COUNT                  (sizeof(g_tx_macs) / sizeof(g_tx_macs[0]))
 
-/* Smoothing window, in radar updates. At a 20 Hz transmit rate this is ~1.25 s. */
-#define RADAR_WINDOW_LEN            25
+/* Smoothing window, in radar updates. esp-radar releases one update per half window
+ * of CSI, which is ~10 Hz at a 100 Hz transmit rate, so this is ~1 s. It is not one
+ * update per packet. */
+#define RADAR_WINDOW_LEN            10
 
 /* How often a PRESENCE: line goes out, independent of the radar update rate. */
 #define REPORT_PERIOD_MS            100
@@ -69,6 +70,16 @@ static const uint8_t g_tx_macs[][6] = {
 
 /* Empty-room calibration length. */
 #define CALIB_SECONDS               30
+
+/* How long to wait after arming before training actually starts, so there is time to
+ * get out of the room. Not just convenience: esp-radar derives jitter_threshold from a
+ * running maximum, so anything recorded during training raises it permanently and
+ * walking out of shot in the first seconds poisons the whole pass. */
+#define CALIB_LEADIN_SECONDS        15
+
+/* Cap on the lead-in when a link never comes alive. Past this, training starts anyway
+ * and says so -- one dead transmitter should not stall calibration forever. */
+#define CALIB_LEADIN_MAX_SECONDS    30
 
 /* BOOT button. Note it cannot be sampled at startup to mean "recalibrate": holding
  * GPIO0 low through reset puts the chip in download mode and no firmware runs at
@@ -117,8 +128,22 @@ typedef struct {
 static link_t g_links[LINK_COUNT];
 static SemaphoreHandle_t g_links_mutex;
 
-static volatile bool g_calibrating;
-static int64_t g_calib_start_us;
+/* One esp-radar peer per transmitter, same order as g_links. Only the training calls
+ * need these handles; the radar callback identifies its link by MAC instead. */
+static esp_radar_handle_t g_peers[LINK_COUNT];
+
+/* Calibration runs as three phases: idle, a countdown that lets the room empty, then
+ * the training pass itself. Only the last one has esp-radar collecting samples. */
+typedef enum {
+    CALIB_IDLE = 0,
+    CALIB_LEADIN,
+    CALIB_TRAINING,
+} calib_phase_t;
+
+static volatile calib_phase_t g_calib_phase = CALIB_IDLE;
+
+/* When the *current* phase started, not when calibration was armed. */
+static int64_t g_calib_phase_start_us;
 
 /* Values persisted per link. Kept as one blob so a schema change is one key. */
 typedef struct __attribute__((packed)) {
@@ -309,9 +334,33 @@ static bool nvs_load_links(void)
     return all_loaded;
 }
 
-/* Start an empty-room calibration pass. Clears every verdict so nothing is reported
- * from stale thresholds while training runs. */
-static void calibration_begin(void)
+/* True when every link has seen a packet recently. Training against a link that is not
+ * yet receiving collects nothing at all, so the lead-in waits for this rather than
+ * trusting a bare timer -- on a cold boot the radio needs about half a second before
+ * the first frame arrives. */
+static bool all_links_alive(void)
+{
+    int64_t now_us = esp_timer_get_time();
+    bool all = true;
+
+    xSemaphoreTake(g_links_mutex, portMAX_DELAY);
+    for (size_t i = 0; i < LINK_COUNT; i++) {
+        int64_t last_us = g_links[i].last_packet_us;
+
+        if (last_us == 0 || (now_us - last_us) / 1000 >= LINK_TIMEOUT_MS) {
+            all = false;
+            break;
+        }
+    }
+    xSemaphoreGive(g_links_mutex);
+
+    return all;
+}
+
+/* Arm a calibration pass. Clears every verdict so nothing is reported from stale
+ * thresholds, then starts the countdown -- training itself begins later, in
+ * calibration_train_start(). */
+static void calibration_arm(void)
 {
     xSemaphoreTake(g_links_mutex, portMAX_DELAY);
     for (size_t i = 0; i < LINK_COUNT; i++) {
@@ -323,53 +372,91 @@ static void calibration_begin(void)
     }
     xSemaphoreGive(g_links_mutex);
 
-    esp_err_t err = esp_radar_train_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_radar_train_start failed: %s", esp_err_to_name(err));
-        return;
-    }
-
-    g_calib_start_us = esp_timer_get_time();
-    g_calibrating = true;
-    ESP_LOGW(TAG, "calibrating for %d s -- LEAVE THE ROOM NOW", CALIB_SECONDS);
+    g_calib_phase_start_us = esp_timer_get_time();
+    g_calib_phase = CALIB_LEADIN;
+    ESP_LOGW(TAG, "calibration armed -- LEAVE THE ROOM, training starts in %d s",
+             CALIB_LEADIN_SECONDS);
 }
 
-/* Stop calibration, keep the thresholds it produced, and persist them.
+/* Lead-in over: begin the training pass on every link.
  *
- * PHASE 3: esp_radar_train_stop() is the legacy single-peer call. With peers
- * registered, use esp_radar_train_stop_ex(handle, &w, &j) once per peer so each link
- * gets its own thresholds. */
+ * Per peer. A link whose transmitter is off still starts training happily -- it simply
+ * collects no samples, and calibration_finish() is where that surfaces. */
+static void calibration_train_start(void)
+{
+    size_t started = 0;
+
+    for (size_t i = 0; i < LINK_COUNT; i++) {
+        esp_err_t err = esp_radar_train_start_ex(g_peers[i]);
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "link %u: esp_radar_train_start_ex failed: %s",
+                     (unsigned)i, esp_err_to_name(err));
+            continue;
+        }
+        started++;
+    }
+
+    if (started == 0) {
+        ESP_LOGE(TAG, "no link could start training; calibration abandoned");
+        g_calib_phase = CALIB_IDLE;
+        return;
+    }
+
+    g_calib_phase_start_us = esp_timer_get_time();
+    g_calib_phase = CALIB_TRAINING;
+    ESP_LOGW(TAG, "training %u link(s) for %d s -- STAY OUT", (unsigned)started, CALIB_SECONDS);
+}
+
+/* Stop calibration, keep whatever thresholds each link produced, and persist them.
+ *
+ * Per peer, because two transmitters on different paths through the room see
+ * different multipath -- one shared threshold would leave the quieter link either
+ * permanently triggered or permanently deaf. A link that fails does not invalidate
+ * the other, so each is judged on its own and the survivors are still saved. */
 static void calibration_finish(void)
 {
-    float wander_threshold = 0.0f;
-    float jitter_threshold = 0.0f;
+    size_t calibrated = 0;
 
-    g_calibrating = false;
+    g_calib_phase = CALIB_IDLE;
 
-    esp_err_t err = esp_radar_train_stop(&wander_threshold, &jitter_threshold);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_radar_train_stop failed: %s -- was the link alive?",
-                 esp_err_to_name(err));
-        return;
-    }
-
-    if (wander_threshold <= 0.0f || jitter_threshold <= 0.0f) {
-        ESP_LOGE(TAG, "calibration produced no usable thresholds (wander=%.6f jitter=%.6f). "
-                 "Check that a transmitter is powered and on channel %d",
-                 wander_threshold, jitter_threshold, CONFIG_WIFI_CHANNEL);
-        return;
-    }
-
-    xSemaphoreTake(g_links_mutex, portMAX_DELAY);
     for (size_t i = 0; i < LINK_COUNT; i++) {
+        float wander_threshold = 0.0f;
+        float jitter_threshold = 0.0f;
+
+        esp_err_t err = esp_radar_train_stop_ex(g_peers[i], &wander_threshold, &jitter_threshold);
+
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "link %u (" MACSTR "): esp_radar_train_stop_ex failed: %s -- was that "
+                     "transmitter powered and on channel %d?",
+                     (unsigned)i, MAC2STR(g_tx_macs[i]), esp_err_to_name(err), CONFIG_WIFI_CHANNEL);
+            continue;
+        }
+
+        if (wander_threshold <= 0.0f || jitter_threshold <= 0.0f) {
+            ESP_LOGE(TAG, "link %u (" MACSTR "): no usable thresholds (wander=%.6f jitter=%.6f)",
+                     (unsigned)i, MAC2STR(g_tx_macs[i]), wander_threshold, jitter_threshold);
+            continue;
+        }
+
+        xSemaphoreTake(g_links_mutex, portMAX_DELAY);
         g_links[i].wander_threshold = wander_threshold;
         g_links[i].jitter_threshold = jitter_threshold;
         g_links[i].calibrated = true;
-    }
-    xSemaphoreGive(g_links_mutex);
+        xSemaphoreGive(g_links_mutex);
 
-    ESP_LOGI(TAG, "calibration done: wander_th=%.6f jitter_th=%.6f",
-             wander_threshold, jitter_threshold);
+        calibrated++;
+        ESP_LOGI(TAG, "link %u (" MACSTR "): wander_th=%.6f jitter_th=%.6f",
+                 (unsigned)i, MAC2STR(g_tx_macs[i]), wander_threshold, jitter_threshold);
+    }
+
+    if (calibrated == 0) {
+        ESP_LOGE(TAG, "calibration produced nothing on any link; verdicts stay off");
+        return;
+    }
+
+    ESP_LOGI(TAG, "calibration done: %u/%u link(s)",
+             (unsigned)calibrated, (unsigned)LINK_COUNT);
     nvs_store_links();
 }
 
@@ -387,15 +474,22 @@ static void csi_filtered_cb(void *ctx, const wifi_csi_filtered_info_t *info)
     g_links[index].last_packet_us = esp_timer_get_time();
 }
 
-/* Radar callback: one presence/motion update for the link being tracked.
+/* Radar callback: one presence/motion update, tagged with the transmitter it came
+ * from. That tag is the whole point of the multi-peer path -- it is what makes two
+ * links tellable apart.
  *
- * PHASE 3: switch dec_config to wifi_radar_cb_ex, whose signature is
- * (ctx, const uint8_t mac[6], const wifi_radar_info_t *info), and replace the
- * hardcoded index 0 with link_index_for_mac(mac). That is the whole change. */
-static void wifi_radar_cb(void *ctx, const wifi_radar_info_t *info)
+ * esp_radar_init() always leaves a catch-all peer registered and this fires for it
+ * too, so an unrecognised MAC has to be dropped rather than folded into a link. */
+static void wifi_radar_cb_ex(void *ctx, const uint8_t mac[6], const wifi_radar_info_t *info)
 {
+    int index = link_index_for_mac(mac);
+
+    if (index < 0) {
+        return;
+    }
+
     xSemaphoreTake(g_links_mutex, portMAX_DELAY);
-    link_push(&g_links[0], info->waveform_wander, info->waveform_jitter);
+    link_push(&g_links[index], info->waveform_wander, info->waveform_jitter);
     xSemaphoreGive(g_links_mutex);
 }
 
@@ -408,7 +502,8 @@ static void wifi_radar_cb(void *ctx, const wifi_radar_info_t *info)
 static void report_once(char *line, size_t line_len)
 {
     link_t snapshot[LINK_COUNT];
-    bool calibrating;
+    calib_phase_t phase;
+    const char *phase_name;
     int calib_remaining = 0;
     int64_t now_us;
 
@@ -419,17 +514,36 @@ static void report_once(char *line, size_t line_len)
     xSemaphoreGive(g_links_mutex);
 
     now_us = esp_timer_get_time();
-    calibrating = g_calibrating;
-    if (calibrating) {
-        calib_remaining = CALIB_SECONDS - (int)((now_us - g_calib_start_us) / 1000000);
-        if (calib_remaining < 0) {
-            calib_remaining = 0;
-        }
+    phase = g_calib_phase;
+
+    /* calib_remaining counts down the current phase, so the Pi can show "12 s to
+     * leave" and "20 s of training left" as the different things they are. */
+    switch (phase) {
+    case CALIB_LEADIN:
+        phase_name = "leadin";
+        calib_remaining = CALIB_LEADIN_SECONDS - (int)((now_us - g_calib_phase_start_us) / 1000000);
+        break;
+
+    case CALIB_TRAINING:
+        phase_name = "training";
+        calib_remaining = CALIB_SECONDS - (int)((now_us - g_calib_phase_start_us) / 1000000);
+        break;
+
+    default:
+        phase_name = "none";
+        break;
     }
 
+    if (calib_remaining < 0) {
+        calib_remaining = 0;
+    }
+
+    /* calibrating stays 1 across both phases -- either way the verdicts below are not
+     * live data and must not be fused. */
     int n = snprintf(line, line_len,
-                     "PRESENCE:{\"t\":%" PRId64 ",\"calibrating\":%d,\"calib_remaining\":%d,\"links\":[",
-                     now_us, calibrating ? 1 : 0, calib_remaining);
+                     "PRESENCE:{\"t\":%" PRId64 ",\"calibrating\":%d,\"calib_phase\":\"%s\","
+                     "\"calib_remaining\":%d,\"links\":[",
+                     now_us, (phase != CALIB_IDLE) ? 1 : 0, phase_name, calib_remaining);
 
     for (size_t i = 0; i < LINK_COUNT && n > 0 && n < (int)line_len; i++) {
         int64_t age_ms = (now_us - snapshot[i].last_packet_us) / 1000;
@@ -494,15 +608,25 @@ static void radar_init(void)
     config.wifi_config.bandwidths.ghz_2g = WIFI_BW_HT40;
     config.wifi_config.second_chan = WIFI_SECOND_CHAN_BELOW;
 
-    /* PHASE 3: drop this filter (leave it broadcast) and register one
-     * esp_radar_new_peer() per TX MAC instead -- the peer table then does the
-     * matching, and exact-match peers take precedence over a wildcard. */
-    memcpy(config.csi_config.filter_mac, g_tx_macs[0], 6);
+    /* filter_mac is deliberately left at its broadcast default. Setting it selects a
+     * single transmitter, which is the opposite of what two links need; the peer
+     * table below does the matching instead, and an exact-match peer wins over the
+     * catch-all that broadcast leaves behind. */
     config.csi_config.csi_filtered_cb = csi_filtered_cb;
 
-    config.dec_config.wifi_radar_cb = wifi_radar_cb;
+    config.dec_config.wifi_radar_cb_ex = wifi_radar_cb_ex;
 
     ESP_ERROR_CHECK(esp_radar_init(&config));
+
+    /* One peer per transmitter, each with its own ring buffer, training state and
+     * thresholds. Registering these is also what moves esp-radar off its single-peer
+     * legacy path, where every packet would be forced through one default peer.
+     *
+     * Registered before esp_radar_start(), which then allocates buffers for every
+     * peer it finds. */
+    for (size_t i = 0; i < LINK_COUNT; i++) {
+        ESP_ERROR_CHECK(esp_radar_new_peer(g_tx_macs[i], &g_peers[i]));
+    }
 }
 
 /* Configure the BOOT button as a recalibrate trigger. */
@@ -560,8 +684,9 @@ void app_main(void)
                  g_links[i].wander_threshold, g_links[i].jitter_threshold,
                  g_links[i].calibrated ? "" : "  (NOT CALIBRATED)");
     }
-    ESP_LOGI(TAG, "press the BOOT button at any time to recalibrate (%d s, empty room)",
-             CALIB_SECONDS);
+    ESP_LOGI(TAG, "press the BOOT button at any time to recalibrate "
+             "(%d s to leave the room, then %d s of training)",
+             CALIB_LEADIN_SECONDS, CALIB_SECONDS);
 
     button_init();
     radar_init();
@@ -570,20 +695,45 @@ void app_main(void)
     xTaskCreate(report_task, "presence_report", 4096, NULL, 5, NULL);
 
     /* No saved thresholds means nothing can be detected yet, so calibrate once now
-     * rather than reporting a permanent "clear". */
+     * rather than reporting a permanent "clear". Arming rather than training straight
+     * away also keeps the pass away from the boot transient: at this point the first
+     * CSI frame has not arrived and gain compensation has not baselined. */
     if (!have_calibration) {
         ESP_LOGW(TAG, "no saved calibration");
-        calibration_begin();
+        calibration_arm();
     }
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(100));
 
-        if (g_calibrating &&
-                (esp_timer_get_time() - g_calib_start_us) >= (int64_t)CALIB_SECONDS * 1000000) {
-            calibration_finish();
-        } else if (!g_calibrating && button_pressed()) {
-            calibration_begin();
+        int64_t phase_elapsed_s = (esp_timer_get_time() - g_calib_phase_start_us) / 1000000;
+
+        switch (g_calib_phase) {
+        case CALIB_LEADIN:
+            /* Hold for the countdown AND until every link is receiving. Capped, so a
+             * transmitter that never comes up delays calibration rather than blocking
+             * it forever -- and the delay is reported instead of passing silently. */
+            if (phase_elapsed_s >= CALIB_LEADIN_SECONDS && all_links_alive()) {
+                calibration_train_start();
+            } else if (phase_elapsed_s >= CALIB_LEADIN_MAX_SECONDS) {
+                ESP_LOGW(TAG, "a link is still dead after %d s; training anyway",
+                         CALIB_LEADIN_MAX_SECONDS);
+                calibration_train_start();
+            }
+            break;
+
+        case CALIB_TRAINING:
+            if (phase_elapsed_s >= CALIB_SECONDS) {
+                calibration_finish();
+            }
+            break;
+
+        case CALIB_IDLE:
+        default:
+            if (button_pressed()) {
+                calibration_arm();
+            }
+            break;
         }
     }
 }

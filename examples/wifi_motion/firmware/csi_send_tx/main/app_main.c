@@ -15,13 +15,15 @@
 /*
  * csi_send_tx -- the transmitter half of the wifi_motion experiment.
  *
- * Broadcasts a 4-byte ESP-NOW packet 20 times a second on a fixed channel, at a
- * fixed PHY rate, from a recognisable MAC. It never joins a network and never
- * listens for a reply; csi_recv_rx measures the CSI of these packets and the
- * Raspberry Pi does all of the analysis.
+ * Broadcasts a 4-byte ESP-NOW packet 100 times a second on a fixed channel, at a
+ * fixed PHY rate, from a per-board MAC. It never joins a network and never listens
+ * for a reply; csi_recv_slave measures the CSI of these packets, runs esp-radar on
+ * it, and reports a verdict per transmitter to the Raspberry Pi.
  *
- * The constants below MUST match csi_recv_rx/main/app_main.c -- change one only
- * and the boards stop hearing each other with no error message.
+ * The channel and bandwidth below MUST match csi_recv_slave/main/app_main.c --
+ * change one only and the boards stop hearing each other with no error message.
+ * The MAC no longer has to match: it is derived per board, and the receiver lists
+ * both in its own table.
  *
  * Background, output format, chip-family notes and troubleshooting:
  *   wifi_motion/docs/FIRMWARE_NOTES.md
@@ -55,18 +57,26 @@
 #define CONFIG_ESP_NOW_PHYMODE           WIFI_PHY_MODE_HT40
 #define CONFIG_ESP_NOW_RATE             WIFI_PHY_RATE_MCS0_LGI
 
-/* 20 Hz per transmitter, down from upstream's 100: the receiver's USB CDC link
-   cannot keep up at 100 Hz with 2+ transmitters. */
-#define CONFIG_SEND_FREQUENCY               20
+/* Keep at upstream's 100 Hz. esp-radar's decoder sizes its window from
+   csi_recv_interval (10 ms by default), and below ~33 Hz every window is discarded
+   as too small, so the receiver produces no verdicts at all. If this has to drop to
+   50 Hz, set csi_config.csi_recv_interval = 20 in csi_recv_slave to match. */
+#define CONFIG_SEND_FREQUENCY               100
 
 /* IDF 6.0 renamed this enum. Alias it so the same source builds on 5.x and 6.x. */
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
 #define ESP_IF_WIFI_STA ESP_MAC_WIFI_STA
 #endif
 
-/* This board's own MAC, and what csi_recv_rx filters on. Must stay byte-identical
-   in both files. */
-static const uint8_t CONFIG_CSI_SEND_MAC[] = {0x1a, 0x00, 0x00, 0x00, 0x00, 0x00};
+/* This board's own MAC. The last two bytes are replaced at boot with the last two
+   of the factory MAC, so one binary gives every transmitter a distinct identity --
+   which is what lets csi_recv_slave register a separate esp-radar peer per board
+   and attribute each result to the link it arrived on. The board logs the finished
+   MAC at boot; copy that into g_tx_macs[] in csi_recv_slave.
+
+   Consequence: this board is no longer visible to csi_recv_rx, the raw-CSI
+   diagnostic build, which still filters on the fixed 1a:00:00:00:00:00. */
+static uint8_t CONFIG_CSI_SEND_MAC[] = {0x1a, 0x00, 0x00, 0x00, 0x00, 0x00};
 
 static const char *TAG = "csi_send";
 
@@ -77,6 +87,14 @@ static const char *TAG = "csi_send";
  */
 static void wifi_init()
 {
+    /* Personalise the MAC first, before esp_wifi_set_mac() below reads it. This is
+       an efuse read, so it keeps returning the factory value afterwards -- it is not
+       reading back whatever we just set. */
+    uint8_t factory_mac[6];
+    ESP_ERROR_CHECK(esp_read_mac(factory_mac, ESP_MAC_WIFI_STA));
+    CONFIG_CSI_SEND_MAC[4] = factory_mac[4];
+    CONFIG_CSI_SEND_MAC[5] = factory_mac[5];
+
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(esp_netif_init());
 
