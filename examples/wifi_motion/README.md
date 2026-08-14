@@ -5,23 +5,19 @@ Three standalone ESP-IDF projects that are flashed on to their respective Seeed 
 Deployment shape **2 TX + 1 RX**: two boards run `csi_send_tx`, one runs
 `csi_recv_slave`. `csi_recv_rx` used for testing single link with raw CSI (no `esp-radar` component).
 
----
+```
+[Tx 1]---ESP-NOW---\
+[Tx 2]---ESP-NOW-------> [Rx] --- USBC ---> [Pi] ---peat-mesh---> [User Interface]
+[Tx n]---ESP-NOW---/
+```
 
-**Data Flow**
-![Data Flow Diagram](https://github.com/kanelee1/csi-presence-detection/blob/main/examples/wifi_motion/docs/diagrams/data-flow.drawio.png)
+## **Deployment Diagram**
 
-**Deployment Diagram**
-![Deployment Diagram](https://github.com/kanelee1/csi-presence-detection/blob/main/examples/wifi_motion/docs/diagrams/deployment-diagram.drawio.png)
+<img src="https://github.com/kanelee1/csi-presence-detection/blob/main/examples/wifi_motion/docs/diagrams/deployment-diagram.drawio.png" 
+alt="IMAGE ALT TEXT HERE" height="500" border="10" />
 
----
 
-Background — CSI theory, the shared constants, the CSV column list, calibration and
-troubleshooting — is in [`docs/FIRMWARE_NOTES.md`](docs/FIRMWARE_NOTES.md).
-Plan and status: [`docs/PLAN.md`](docs/PLAN.md), [`TASKS.md`](TASKS.md).
-
----
-
-## `firmware/csi_send_tx/` — transmitter (Tx)
+## `firmware/csi_send_tx/` — Transmitter (Tx)
 
 A copy of `examples/get-started/csi_send`. Broadcasts a 4-byte ESP-NOW packet at
 100 Hz on channel 11, HT40, at a pinned PHY rate. Never joins a network, never
@@ -43,7 +39,7 @@ does **not** have to match — the receiver lists both transmitters in its own t
 After flashing a new transmitter, copy the MAC it logs at boot into `g_tx_macs[]` in
 `csi_recv_slave/main/app_main.c`.
 
-## `firmware/csi_recv_slave/` — receiver (Rx)
+## `firmware/csi_recv_slave/` — Receiver (Rx)
 
 Based on `XIAO_esp-csi/examples/room_presence_detection/recv_slave`, with the ESP-NOW
 report path and WS2812 LED removed and a prefixed-JSON protocol added. Runs
@@ -60,7 +56,7 @@ report path and WS2812 LED removed and a prefixed-JSON protocol added. Runs
 
 Output is line-delimited JSON on the USB console, one line per report:
 
-```
+```json
 PRESENCE:{
   "t": 351498442,                   /* Receiving node's internal clock timestamp since boot */
   "calibrating": 0,                 /* 0/1 value to tell if calibrating *TODO: change to bool */
