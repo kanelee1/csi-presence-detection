@@ -5,12 +5,15 @@ Three standalone ESP-IDF projects that are flashed on to their respective Seeed 
 Deployment shape **2 TX + 1 RX**: two boards run `csi_send_tx`, one runs
 `csi_recv_slave`. `csi_recv_rx` used for testing single link with raw CSI (no `esp-radar` component).
 
-**Fig. 1:**
-![Data Flow Diagram](/wifi_motion/docs/diagrams/data-flow.drawio.png)
+---
 
-**Fig. 2**
-![Deployment Diagram](/wifi_motion/docs/diagrams/deployment-diagram.drawio.png)
+**Data Flow**
+![Data Flow Diagram](https://github.com/kanelee1/csi-presence-detection/blob/main/examples/wifi_motion/docs/diagrams/data-flow.drawio.png)
 
+**Deployment Diagram**
+![Deployment Diagram](https://github.com/kanelee1/csi-presence-detection/blob/main/examples/wifi_motion/docs/diagrams/deployment-diagram.drawio.png)
+
+---
 
 Background — CSI theory, the shared constants, the CSV column list, calibration and
 troubleshooting — is in [`docs/FIRMWARE_NOTES.md`](docs/FIRMWARE_NOTES.md).
