@@ -567,6 +567,19 @@ flush — `window_start_seq += window / 2`, so roughly every 10 frames, about 10
 transmit rate. A 25-slot smoothing window is therefore ~2.5 s, not the ~1.25 s a per-packet reading
 would suggest. It is set to 10 (~1 s).
 
-**The `*_sensitivity` multipliers read backwards.** The test is `value * sensitivity > threshold`, so
-`0.20` means "trigger at 5× the calibrated baseline" and a *larger* sensitivity makes the link *less*
-sensitive. Worth inverting before anyone tunes them.
+**The `*_sensitivity` multipliers are named for what they do, not scaled for it.** The test is
+`value * sensitivity > threshold`, i.e. it trips when `value > threshold / sensitivity`. So `0.20`
+means "trigger at 5× the calibrated baseline", and a *larger* sensitivity **lowers** that bar and
+makes the link *more* sensitive — the name reads the right way round, but the useful number is the
+reciprocal, and 0.15/0.20 are multiples of 6.7×/5× hiding as fractions.
+
+**Sensitivities are persisted, so editing the defaults is not enough.** They are seeded at
+`app_main()` and then overwritten by `nvs_load_links()` from the stored blob, so a reflash keeps
+using the old value. Changing the default needs `idf.py erase-flash`, which also clears the
+thresholds — recalibrate afterwards.
+
+**The thresholds are not in the `PRESENCE:` line**, so a host cannot tell how close a metric came to
+tripping — only whether it did. They are logged at boot and again after each calibration pass; read
+them there and divide by the sensitivity by hand. Adding them to the JSON is tempting and cheap, but
+the line shape is a consumed interface with more than one parser on the other end, so it needs
+coordinating rather than just doing.

@@ -87,6 +87,11 @@ PRESENCE:{
 }
 ```
 
+**This shape is a consumed interface** — host-side parsers depend on it, so treat
+a field addition as a breaking change and coordinate it. The calibrated thresholds
+are deliberately *not* in here; they are logged at boot and after each calibration
+pass instead.
+
 ## `firmware/csi_recv_rx/` — receiver (raw CSI)
 
 A copy of `examples/get-started/csi_recv`. Same hardware role as `csi_recv_slave` —
