@@ -1,32 +1,35 @@
 # wifi_motion firmware guide
 
-Three standalone ESP-IDF projects, each flashed onto its own Seeed XIAO ESP32S3
-board. `cd` into a project directory before running `idf.py`.
+Three standalone ESP-IDF projects across five Seeed XIAO ESP32S3 boards. `cd`
+into a project directory before running `idf.py`.
 
-Deployment shape is **2 TX + 1 RX**: two boards run `csi_send_tx`, one runs
-`csi_recv_slave`. `csi_recv_rx` is the testing build for checking a single link
-with raw CSI (no `esp-radar` component).
+Deployment shape is **4 TX + 1 RX**: four boards run `csi_send_tx`, one runs
+`csi_recv_slave`. All five boards are flashed, and the receiver sees all four
+transmitters. `csi_recv_rx` is the testing build for checking a single link with
+raw CSI (no `esp-radar` component); flash it onto the receiver board temporarily
+when a verdict needs checking against real waveforms.
 
 ```
 [Tx 1]---ESP-NOW---\
-[Tx 2]---ESP-NOW-------> [Rx] --- USB-C ---> [Pi] ---peat-mesh---> [User Interface]
-[Tx n]---ESP-NOW---/
+[Tx 2]---ESP-NOW----\
+[Tx 3]---ESP-NOW-------> [Rx] --- USB-C ---> [Pi] ---peat-mesh---> [User Interface]
+[Tx 4]---ESP-NOW----/
 ```
 
-<img src="docs/diagrams/data-flow.drawio.png" alt="Data flow: Tx 1, Tx 2 and further transmitters send ESP-NOW to a single Rx, which sends over USB/JTAG to the Pi, which syncs to user devices over peat-mesh." height="440" />
+<img src="docs/diagrams/data-flow.drawio.png" alt="Data flow: four transmitters send ESP-NOW to a single Rx, which sends over USB/JTAG to the Pi, which syncs to user devices over peat-mesh." height="440" />
 
 ## Related docs
 
 This README covers the firmware only. The rest of the project lives alongside it:
 
-- `TASKS.md`: task checklist and current status, phase by phase.
-- `docs/PLAN.md`: the full plan and the reasoning behind each decision.
-- `docs/FIRMWARE_NOTES.md`: CSI background, chip-family branching, gain compensation, and everything learned running `csi_recv_slave` on hardware.
-- `python/`: the Pi-side code. `python/pi/` holds the serial reader. The loose scripts (`csi-parser.py`, `csi-presence.py`) are earlier work kept only for reference, superseded by on-device `esp-radar`.
+- `CLAUDE.md` at the repository root: room geometry, the position algorithm, the data shapes, Pi setup, the web UI plan, current status, and the firmware background. `TASKS.md`, `docs/PLAN.md` and `docs/FIRMWARE_NOTES.md` were deleted 2026-08-26 and folded into it. The original firmware notes are recoverable with `git show 9faf44f:examples/wifi_motion/docs/FIRMWARE_NOTES.md`.
+- `README.md` at the repository root: system overview, architecture, and the design decisions behind this shape.
+- `python/room_locate/`: the Pi-side locator. `room_locate.py` turns the per-link numbers below into an (x, y) position, `record.py` captures labeled ground-truth data, `tune.py` fits the knobs against it, and `config.json` holds the room geometry in metres.
+- `python/tools/json_parser.py`: pretty-prints the receiver's serial output for eyeballing a live link.
 
-## Deployment diagram
-
-<img src="docs/diagrams/deployment-diagram.drawio.png" alt="Deployment: a transmitter running csi_send_tx sends ESP-NOW packets to a receiver running esp-radar, which connects over USB/JTAG to a Raspberry Pi running an ingestion script and a Peat gateway, which syncs PeatEvents over peat-protocol to a user device with a dashboard UI." height="500" />
+Note for anyone writing a parser: the receiver's lines carry a `PRESENCE:` prefix
+ahead of the JSON, so the prefix has to be stripped before decoding. See the
+`csi_recv_slave` section below.
 
 ## `firmware/csi_send_tx/` (transmitter, Tx)
 
@@ -45,8 +48,8 @@ never listens for a reply.
 | `README.md` | Project readme. |
 
 Two constants must match `csi_recv_slave`: channel 11 and HT40 bandwidth. The
-MAC does **not** have to match. The receiver lists both transmitters in its own
-table.
+MAC does **not** have to match. The receiver lists all four transmitters in its
+own table.
 
 After flashing a new transmitter, copy the MAC it logs at boot into `g_tx_macs[]`
 in `csi_recv_slave/main/app_main.c`.
@@ -67,7 +70,12 @@ per link.
 | `sdkconfig.defaults` | Console on USB Serial/JTAG (the XIAO has no USB-UART bridge), CSI on, TX aggregation off, 30 s task watchdog for the long calibration pass, perf optimisation. |
 | `.clangd` | Same clangd flag filter. |
 
-Output is line-delimited JSON on the USB console, one line per report:
+Output is line-delimited JSON on the USB console, one line per report, at about
+10 Hz. The `PRESENCE:` prefix lets the JSON share the console with ordinary
+ESP-IDF logs; a reader has to strip it before decoding. The real output carries
+one entry per transmitter, so four. The example below is trimmed to two, with the
+second showing what a dead link looks like: `alive` drops to 0 and every figure
+reads zero rather than the entry disappearing.
 
 ```json
 PRESENCE:{
