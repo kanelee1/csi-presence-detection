@@ -14,15 +14,9 @@ Every project is standalone — there is no top-level build. `cd` into a project
 
 There is an ongoing project in this checkout that is **not** part of upstream `espressif/esp-csi`: a human presence + coarse-location experiment on Seeed XIAO ESP32S3 boards, with detection running on-device via the `esp-radar` component and results relayed by a Raspberry Pi.
 
-**The plan was revised on 2026-08-12** — an earlier version streamed raw CSI to the Pi and did all the analysis in Python. That is dropped. `esp-radar` 0.3.4 has a multi-peer API (`esp_radar_new_peer` + `wifi_radar_cb_ex` + `esp_radar_train_*_ex`) giving per-transmitter presence/motion detection with independent calibration per link, so the Python analysis layer was solving a problem the component already solves. Do not resurrect `features.py` / `calibrate.py` / `classify.py`; see "Superseded tasks" in `wifi_motion/TASKS.md`.
-
 The project brief is to understand *what it would take* to map people's locations in a building, and how **peat-mesh** could layer onto it — including across nodes of differing technology. peat is half the brief, not an add-on, and documented infeasibility is an acceptable outcome.
 
-- **Plan — read this first before any `wifi_motion/` work:** `wifi_motion/docs/PLAN.md`
-- **Task checklist and current status:** `wifi_motion/TASKS.md`
-- **Firmware background** (CSI theory, the shared constants, chip-family forks, the CSV column list, gain compensation, troubleshooting): `wifi_motion/docs/FIRMWARE_NOTES.md`. The two `app_main.c` files keep only brief per-function comments and point here — put new prose in the doc, not in the source.
-
-Shape: **3 ESP32-S3 boards total — 2 TX + 1 RX**, and that count fixes the topology. Two transmitter boards (`wifi_motion/firmware/csi_send_tx`, a copy of `examples/get-started/csi_send`) broadcast ESP-NOW at 20 Hz; one receiver (`wifi_motion/firmware/csi_recv_slave`, based on `XIAO_esp-csi/examples/room_presence_detection/recv_slave`) runs `esp-radar` with one peer per TX MAC and prints prefixed JSON verdict lines (`PRESENCE:{...}`) over USB Serial/JTAG at ~10 Hz; the Pi fuses links into a zone and hands the result to `publish()`.
+- **Firmware background** is in **The Rx firmware detector** below. The former `wifi_motion/docs/FIRMWARE_NOTES.md` was deleted 2026-08-26 and folded into this file; the full original is at `git show 9faf44f:examples/wifi_motion/docs/FIRMWARE_NOTES.md`. The `app_main.c` files keep only brief per-function comments, so put new prose here, not in the source.
 
 `wifi_motion/firmware/csi_recv_rx` stays in the tree **unmodified**, as a raw-CSI diagnostic build — reflash the receiver with it and use `examples/get-started/tools/csi_viewer.html` when the on-device verdicts need checking against real waveforms. Do not debug the verdict from the verdict.
 
@@ -30,13 +24,7 @@ Constraints specific to this project:
 
 - **Never modify `examples/get-started/` to serve `wifi_motion/`.** The upstream examples stay pristine as a known-good reference; the copies under `wifi_motion/firmware/` are what gets edited.
 - Transmitters are told apart by MAC: each derives `1a:00:00:00:XX:YY` from its own factory MAC. The receiver registers one `esp_radar_new_peer()` per TX MAC and uses `wifi_radar_cb_ex`, which delivers the source MAC with each result. Do not reintroduce the upstream pattern of one hardcoded `CONFIG_CSI_SEND_MAC` shared by both sides — it makes multiple transmitters indistinguishable.
-- **Multi-peer is unproven.** The API reads correctly but is not exercised anywhere in either repo (`room_presence_detection` stays on the legacy single-MAC path). Verify it with two TX boards before building on it. Contingency with the same 3 boards is 1 TX + 2 RX, each on the proven single-peer path, both on USB to the Pi.
-- Use `esp_radar_init(&cfg)` (all-in-one) rather than the four granular `esp_radar_*_init()` calls that `recv_slave` uses — the multi-peer API documents it as its prerequisite.
-- **Prefix every data line.** Unprefixed printing from a Wi-Fi or radar callback is what corrupted the Phase 1 stream; the prefix lets ordinary `ESP_LOGx` output coexist. Related upstream bug: an `ESP_LOGx` at INFO level inside `wifi_csi_rx_cb` interleaves with the `ets_printf` CSV — `csi_recv/main/app_main.c:167`.
-- Timestamps come from `esp_timer_get_time()`, never `esp_log_timestamp()` (a log helper that wraps at ~49.7 days — `room_presence_detection` gets this wrong). One receiver stamps every link, so the clock is shared across links for free.
-- The XIAO has no USB-UART bridge, so the receiver's console must be `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y`, not the upstream `CONFIG_ESP_CONSOLE_UART_CUSTOM` (which targets GPIO43/44, the D6/D7 pads). Baud rate is meaningless over USB CDC.
-- Fusion and zone logic live **on the Pi**, not in firmware, so they can be tuned without reflashing. The firmware's job ends at per-link verdicts.
-- peat-mesh is Phase 6, from **2026-08-17**, with an incoming teammate who knows it. Results exit through the swappable `publish()` seam in `wifi_motion/pi/publish.py`. See Appendix C of the plan before starting.
+
 
 ## Environment
 
@@ -144,16 +132,612 @@ Built on the registry component `esp-radar` (`esp_radar_*` API: `esp_radar_wifi_
 - **`wifi_sensing_demo`** — IDF ≥ 5.4 only. Uses the higher-level `esp_wifi_sensing` FSM (create → add AP channel + two fixed peer MACs → register ACTIVE/INACTIVE callbacks → start → optionally `ping_router_start`). Its serial protocol is line-delimited JSON prefixed `HMS:` outbound and `HMSCMD ` inbound, deliberately sharing the console with normal ESP logs; `main/web_serial_monitor.c` and `tools/web_serial_monitor.html` are the two halves and must be changed together. LED behaviour and Web Serial period are Kconfig options in `main/Kconfig.projbuild`.
 - **`connect_rainmaker`** — the radar result reported as RainMaker cloud params (`someone_status`, `move_status`, `move_threshold`, …), with threshold calibration persisted to NVS. Heaviest dependency set: `main/idf_component.yml` pulls six components straight from a pinned esp-rainmaker git SHA, so first build is slow and needs network. Uses a custom `partitions.csv`.
 
-## examples/esp-crab — phase-synchronised dual-chip hardware
 
-ESP32-C5 only, and requires the custom `esp-crab` PCB (two C5s sharing one crystal) — it will build but not do anything useful on a devkit. Three firmwares: `master_recv` (extracts CIR, computes amplitude/phase, drives an LVGL screen), `slave_recv` (extracts CIR, forwards it to the master), `slave_send` (transmits packets; can also run on a plain ESP32-C5-DevKitC-1).
+## Who you're talking to
 
-The two chips talk over a board-level UART link (`main/app/app_uart.c`, `UART_NUM_1`), separate from the console UART. `master_recv` bundles a local BSP component (`components/bsp_C5_dual_antenna/`) for display/touch/antenna switching and LVGL UI sources under `main/ui/` — treat `main/ui/screens/` and `main/ui/images/` as SquareLine-generated. Serial output reuses the 15-column `CSI_DATA` format, so `get-started`'s tools can read it.
+Computer science intern, background in fullstack web development (React, JavaScript,
+TypeScript, Node.js). New to: embedded systems, C/C++, Python, Linux, Raspberry Pi,
+microcontrollers, ESP-IDF, FreeRTOS, networking, system design. Struggles with
+information overload and rabbit holes.
 
-## Gotchas
+Response rules they've asked for:
 
-- `examples/get-started/tools/csi_data_read_parse.py` reads `csi_data[6]`/`[7]` as fft/agc gain, which is only correct for the 15-column C5/C6/C61 layout — on the 25-column layout those indices are `mcs`/`bandwidth`. It also always writes the 25-column header into the CSV regardless of what it received.
-- Console baud is pinned to 921600 in the receivers' `sdkconfig.defaults`, and every host tool hardcodes 921600. `csi_send` does not set it.
-- `console_test` needs a real UART port, not USB Serial/JTAG.
-- `element number is not equal` / `data is incomplete` from the Python parser means the host can't drain the UART fast enough while Qt redraws — not a firmware bug.
-- `ESP_ERR_ESPNOW_NO_MEM` on a sender means the channel is congested; change the channel on both boards.
+- Lead with the direct answer in 1 to 3 sentences. Detail after, only if it changes
+  what they should do.
+- Under ~250 words unless they ask for depth or the output is code.
+- Spell out every acronym on first use, every response. "Channel State Information
+  (CSI)", not "CSI".
+- Define jargon in the same sentence you use it.
+- No corporate language. No em dashes. No "it's not X, it's Y" phrasing.
+- Ask before answering when the request depends on project state you don't have, or
+  when hardware you can't verify changes the answer.
+- **Do not write or modify code without explicit approval.** Design and discuss first.
+
+## The project
+
+Detect and roughly locate one human occupant in a room by measuring how their body
+disturbs WiFi signals between fixed ESP32 nodes, then show the result as a dot on a
+dashboard. Research experiment for an internship. Accuracy is not the point;
+understanding feasibility is. A secondary goal is evaluating whether `peat`, a mesh
+coordination protocol, is useful as the layer that distributes the result.
+
+Deliverables: documentation, a demo where a person moving shows as a moving dot, and a
+written conclusion on whether the approach is viable.
+
+### Hardware
+
+- 4x Seeed Studio XIAO ESP32-S3, each with a 2.4 GHz 6 dBi rod antenna
+- Raspberry Pi 5, 16 GB
+- Windows 11 laptop running WSL2 (Windows Subsystem for Linux)
+
+### Data flow
+
+```
+[Tx ESP32] ─┐
+[Tx ESP32] ─┼─ ESP-NOW frames ─▶ [Rx ESP32] ─USB serial─▶ [Pi] ─QUIC─▶ [laptop] ─HTTP─▶ [browser]
+[Tx ESP32] ─┘                     esp-csi +               room_locate.py   peat mesh    React
+[Tx ESP32] ─┘                     esp-radar               + peat-room-node
+```
+
+Four transmitters send ESP-NOW frames at 100 Hz on channel 11. The receiver runs
+esp-csi and esp-radar to produce per-link motion numbers, and emits one JSON line at
+about 10 Hz over USB serial. The Pi runs `room_locate.py` which computes a position and
+pipes JSON to `peat-room-node`, a Rust program written by a teammate, which writes the
+room document into the peat mesh. The laptop holds a replica. A route on the laptop's
+peat node serves that document over HTTP to a React app in the browser.
+
+**The mesh is deliberately load-bearing.** The web server lives on the laptop, not the
+Pi, so the position has to sync across peat before the browser can see it. Unplugging
+the network mid-demo freezes the dot, which is the proof the mesh does work.
+
+
+### Room geometry
+
+Room is 146 inches (3.71 m) along X by 104 inches (2.64 m) along Y. Origin is the corner
+of the Rx wall, which is the **left** wall. X runs the long dimension, Y the short one.
+Landscape was chosen because the dashboard renders on a laptop screen and a 146x104
+canvas fills it naturally.
+
+| Node | X (in) | Y (in) | X (m) | Y (m) |
+|---|---|---|---|---|
+| Rx + Pi | 0 | 52 | 0.00 | 1.32 |
+| Tx1 | 146 | 104 | 3.71 | 2.64 |
+| Tx2 | 146 | 0 | 3.71 | 0.00 |
+| Tx3 | 20 | 104 | 0.51 | 2.64 |
+| Tx4 | 20 | 0 | 0.51 | 0.00 |
+| Room extent | 146 | 104 | 3.71 | 2.64 |
+
+Nine taped ground-truth spots, numbered in columns: 1, 2, 3 nearest the Rx wall, then
+4, 5, 6, then 7, 8, 9.
+
+```
+  Y
+ 104  +---[Tx3]--------------------------[Tx1]+
+      |                                       |
+  78  |       1         4         7           |
+      |                                       |
+  52  [Rx]    2         5         8           |
+      |                                       |
+  26  |       3         6         9           |
+      |                                       |
+   0  +---[Tx4]--------------------------[Tx2]+
+      0    20  36.6      73.2     109.8    146   X
+```
+
+| Spot | X (in) | Y (in) | X (m) | Y (m) |
+|---|---|---|---|---|
+| 1 | 36.6 | 78.0 | 0.93 | 1.98 |
+| 2 | 36.6 | 52.0 | 0.93 | 1.32 |
+| 3 | 36.6 | 26.0 | 0.93 | 0.66 |
+| 4 | 73.2 | 78.0 | 1.86 | 1.98 |
+| 5 | 73.2 | 52.0 | 1.86 | 1.32 |
+| 6 | 73.2 | 26.0 | 1.86 | 0.66 |
+| 7 | 109.8 | 78.0 | 2.79 | 1.98 |
+| 8 | 109.8 | 52.0 | 2.79 | 1.32 |
+| 9 | 109.8 | 26.0 | 2.79 | 0.66 |
+
+All nodes mounted at the same height, around 1.2 m, antennas vertical. Deliberately no
+finer than a 3x3 grid, because expected error is on the order of a metre and a tighter
+grid would measure nothing resolvable.
+
+**The two unit conventions must never coexist.** `config.json` is metres only. Inches
+appear only in physical setup notes like this one.
+
+**Why Tx3 and Tx4 moved from 49 to 20 inches.** A weighted average can only land inside
+the shape formed by the four transmitter positions. With Tx3 and Tx4 at 49 inches the
+column of spots nearest the Rx sat outside that shape and was unreachable no matter how
+the estimator was tuned. A synthetic tuning run confirmed it: error was worst on the row
+nearest the Rx and best on the far row, and the sweep picked `stretch = 1.0` because
+stretch pushes away from the Rx, which is the wrong direction for exactly the spots
+already worst. All nine spots now fall inside the transmitter box.
+
+**Watch on power-up.** Tx3 and Tx4 now sit about 55 inches from the Rx diagonally. If
+their `rssi` reads stronger than roughly -35 dBm the receiver may be saturating, which
+flattens the variation the algorithm depends on. Fix by dropping transmit power in
+firmware for all four, so the links stay comparable to each other.
+
+## Data shapes
+
+### Rx firmware output (input to room_locate.py)
+
+Every line carries a `PRESENCE:` prefix before the JSON:
+
+```
+PRESENCE:{"t":351498442,"calibrating":0,"calib_phase":"none","calib_remaining":0,"links":[{"mac":"1a:00:00:00:3d:a8","alive":1,"present":0,"moving":0,"wander":0.003308,"jitter":0.002819,"rssi":-44,"age":1}]}
+```
+
+The prefix exists so the JSON survives sharing a console with ordinary ESP-IDF logs. It
+is built by the `snprintf` block near the end of `csi_recv_slave/main/app_main.c`.
+
+**Known defect, not yet fixed.** `room_locate.py:parse_line` and `record.py` both test
+`line.startswith("{")` and therefore reject every real frame. On live hardware
+`room_locate.py` prints nothing and looks hung, and `record.py --labeled` writes lines
+through unstamped, producing a capture with no labels. Fix is to strip the prefix before
+the JSON test in both files.
+
+`t` is milliseconds since the ESP32 booted, not a wall clock. It restarts near zero on
+boot, so `t` going backwards is a reliable reboot detector for the host. `wander` is the
+motion number the algorithm uses. `present` and `moving` are the firmware's own verdicts
+and are currently ignored.
+
+### Room document (output of room_locate.py, input to peat-room-node)
+
+```json
+{"room_id":"lab-room-1","t":14500,"occupied":true,"x":2.639,"y":3.71,"radius":0.25,"baseline":{"1a:00:00:00:3d:a8":0.003149},"links":{"1a:00:00:00:3d:a8":{"alive":true,"wander":-0.000107,"rssi":-50,"excess":0.0,"weight":0.0}}}
+```
+
+One line per document, newline delimited, on stdout, about 2 per second.
+
+- `x`, `y`, `radius` in metres. Meaningless when `occupied` is false.
+- `baseline` and `links` always carry the same four MAC address keys.
+- `wander` can be slightly negative. `excess` clamps at zero.
+- A dead transmitter reports `alive: false` with zeros. Keys never disappear at runtime.
+- Each link runs raw to derived: `alive`, `wander`, `rssi`, then `excess`, `weight`.
+
+The shapes differ on purpose. The Rx output is a measurement; the room document is an
+interpretation. If the estimator is swapped for something else, the room document shape
+does not change, so the Rust node and React app do not change either.
+
+## The algorithm
+
+Weighted centroid. Not distance-based, and nothing in it measures range.
+
+1. `excess` per link = `wander` minus that link's empty-room baseline, clamped at 0
+2. `weight` per link = `excess` raised to the `sharpness` power, normalized to sum to 1
+3. position = weighted average of the four transmitter (x, y) positions
+4. stretch: `rx + stretch * (position - rx)`, counteracting the pull toward the middle
+5. clamp inside the room walls
+6. exponential moving average against the previous position, weight `smoothing`
+7. occupancy gate: total `excess` below `gate` means the room reads empty
+
+`radius` comes from how spread the weights are. One dominant link means a small circle;
+four equal weights means the estimator learned nothing, so a large one.
+
+**Why RSSI is not used for distance.** Received Signal Strength Indicator is measured on
+a fixed transmitter-to-receiver link. Both ends are bolted to the floor, so RSSI reports
+link health, not the occupant's distance from anything. It is kept in the document as a
+diagnostic for loose antennas and browned-out nodes.
+
+**Known limitations, all of which belong in the writeup.**
+
+- One occupant only. Two bodies cannot be separated from four scalar numbers.
+- No range along a link. A disturbed link puts the person somewhere on an ellipse with
+  the transmitter and receiver as focal points, not at a point.
+- The estimate can only land inside the shape formed by the four transmitter positions.
+  Moving Tx3 and Tx4 to X = 20 inches brought all nine spots inside that shape, but the
+  limitation itself remains: nothing can be reported behind the Rx wall or outside the
+  transmitter box.
+- `confidence_radius` divides by the configured transmitter count, not the live count.
+  With a dead link the circle reads slightly too confident.
+- All four links dying is indistinguishable from an empty room. The gate trips and the
+  document says `occupied: false`. A loose USB cable will look like nobody home.
+
+## Files
+
+Everything is one repository. Python at `examples/wifi_motion/python/room_locate/`,
+firmware at `examples/wifi_motion/firmware/` in three ESP-IDF projects: `csi_send_tx`,
+`csi_recv_slave` (the modified receiver), and `csi_recv_rx` (unmodified diagnostic).
+
+- `room_locate.py` — the locator. Pure transform functions, one `Locator` class holding
+  the smoothed position, `Config` and `Estimate` dataclasses, serial and replay
+  iterators, two sinks. One file on purpose.
+- `record.py` — labeled recorder. Stamps a ground-truth spot number onto each line.
+  Labeled mode starts paused; type a spot number to begin, `p` to pause, `q` to stop.
+- `tune.py` — two-stage tuner. Stage one picks `gate` from an empty-room capture, stage
+  two sweeps `sharpness` and `stretch` against labeled data and reports mean error in
+  metres per combination plus a per-spot breakdown.
+- `config.json` — room geometry, transmitter positions, baselines, taped spots, and
+  every tuning knob. Tuning never edits code. `Config` carries a `spots` field so
+  `tune.py --write` round-trips it instead of deleting it.
+
+Design choices made for debuggability, worth preserving:
+
+- `Estimate` carries every intermediate (`excess`, `weights`, pre-stretch `centroid`,
+  raw firmware readings) so a wrong dot is diagnosed by printing one object.
+- `Estimate.explain()` prints one aligned line per update with the dominant link starred.
+- Diagnostics always go to stderr, so `--emit` can be piped safely.
+- Bad serial lines are counted and the first three shown verbatim, never raised.
+- Live and replay produce identical `Frame` objects, so there is one code path.
+
+## Pi setup
+
+Pi is headless. User `kane`, hostname `raspberrypi`.
+
+```
+/home/kane/csi-locate/
+├── room_locate.py
+├── record.py
+├── tune.py
+├── config.json
+└── data/
+    ├── empty-2026-08-27.jsonl
+    └── spots-2026-08-27.jsonl
+```
+
+`mkdir -p ~/csi-locate/data` to create it. Add `data/` to `.gitignore`; a five-minute
+capture is about 3,000 lines.
+
+Name every capture with a date and what it is. Captures get repeated, and after a node is
+bumped or baselines are redone an old file is worthless but otherwise indistinguishable.
+
+Copying files, run from the laptop:
+
+```bash
+scp room_locate.py record.py tune.py config.json kane@raspberrypi:~/csi-locate/
+```
+
+```bash
+scp -r kane@raspberrypi:~/csi-locate/data ./
+```
+
+If `raspberrypi` does not resolve, try `raspberrypi.local` or find the IP with `ip addr`
+on the Pi. Set up `ssh-keygen` then `ssh-copy-id kane@raspberrypi` to stop typing the
+password. Run recordings inside `tmux` so a dropped SSH session does not kill a capture
+partway through.
+
+Expect environment problems on the first run, since none of this has executed on the Pi:
+`pyserial` may not be installed, `/dev/ttyACM0` may be a different device path, and the
+user may not be in the `dialout` group needed to read a serial port.
+
+### Commands
+
+Run from `~/csi-locate`.
+
+```bash
+python3 record.py --serial /dev/ttyACM0 --out data/empty-2026-08-27.jsonl
+```
+
+```bash
+python3 record.py --serial /dev/ttyACM0 --out data/spots-2026-08-27.jsonl --labeled
+```
+
+```bash
+python3 tune.py --gate data/empty-2026-08-27.jsonl --position data/spots-2026-08-27.jsonl
+```
+
+```bash
+python3 tune.py --gate data/empty-2026-08-27.jsonl --position data/spots-2026-08-27.jsonl --write
+```
+
+```bash
+python3 room_locate.py --replay data/spots-2026-08-27.jsonl
+```
+
+```bash
+python3 room_locate.py --serial /dev/ttyACM0
+```
+
+```bash
+python3 room_locate.py --serial /dev/ttyACM0 --emit | /path/to/peat-room-node/target/release/peat-room-node --stdin
+```
+
+`--calibrate` is redundant when `tune.py --gate` is used, since that measures baselines
+from the capture file. Recording first is better anyway, because the file is reusable.
+
+The pipe connects Python's stdout to the Rust program's stdin. Only one process can hold
+a serial port open, so Python owns `/dev/ttyACM0` and the Rust node must not also try to
+open it.
+
+## Web UI architecture
+
+Settled shape. The earlier idea of using the `peat-transport` crate is **wrong and
+abandoned**. That crate is read-only with fixed endpoints (`/nodes`, `/cells`,
+`/beacons`) and cannot return an arbitrary room document. A plain Axum server is added
+directly to `peat-room-node` instead. Axum is the framework `peat-transport` happens to
+be built on; the crate itself is not used.
+
+Same binary runs on both machines with different flags:
+
+- **Pi:** reads JSON Lines from stdin, writes each document into the peat mesh
+- **Laptop:** subscribes to the mesh, holds the current document in memory, serves it
+  over HTTP
+
+The web server is on the **laptop, not the Pi**, deliberately. That forces the position
+to sync across peat before the browser can see it. Unplugging the network mid-demo
+freezes the dot, which is the demonstration that the mesh does real work. A server on the
+Pi would prove only that a Pi can serve a web page.
+
+### Data path, two independent phases
+
+Page load, once:
+
+```
+browser requests localhost:8080
+  -> Axum reads dist/index.html off disk, sends it
+  -> browser requests the JS bundle, Axum sends that too
+  -> browser executes it, React mounts, dashboard renders empty
+```
+
+Update loop, twice per second, forever:
+
+```
+Pi: room_locate.py --emit -> stdin -> peat-room-node writes the document
+  -> peat replicates over QUIC (each node writes locally; the mesh reconciles;
+     no node sends a message to a recipient)
+  -> laptop's peat-room-node updates its in-memory copy
+  -> React calls fetch('/api/room')
+  -> Axum handler reads that in-memory copy, serializes to JSON
+  -> React setState, dot moves
+```
+
+`dist/` plays no part in the update loop. The mesh plays no part in page load. Two
+unrelated jobs sharing a port.
+
+HTTP has no way for a server to push, so every transfer starts with the browser asking.
+That is why polling is the mechanism. WebSockets would change that and are **out of
+scope**; build polling.
+
+### Single port versus two ports
+
+Both have identical runtime performance and identical dot smoothness. The data path is
+the same either way.
+
+- **Two ports during development.** Vite on 5173 serving React with hot reload, Axum on
+  8080 serving only `/api/room`. Edit-to-see is about 200 ms. Requires a CORS header
+  allowing `localhost:5173`.
+- **Single port for the demo.** Axum serves both `dist/` and `/api/room` on 8080. No
+  CORS. One process to launch. Costs `npm run build` plus a refresh per UI edit, so 5 to
+  15 seconds each time.
+
+Plan: two ports while building, then build the single-port version once the UI stops
+changing, so the presentation has one thing to launch.
+
+Dot smoothness at 2 Hz comes from three knobs, none related to this choice: `smoothing`
+in `config.json`, a CSS `transition: transform 500ms linear` on the dot element, and
+optional client-side interpolation. The CSS transition is one line and does most of the
+work. Do that first.
+
+`ServeDir` resolves `"dist"` relative to the working directory at launch, not to the
+binary's location, so launching from the wrong folder breaks file serving while
+`/api/room` keeps working. Use `cargo build --release` for the demo.
+
+## Rust work needed on peat-room-node
+
+Two additions. Code sketches written 2026-08-26 are illustrative and were never checked
+against the real source. `MeshHandle`, `write_room`, and `subscribe_room` are stand-ins
+for whatever the node actually exposes.
+
+**Pi side, stdin ingest.** Read JSON Lines from stdin with
+`BufReader::new(tokio::io::stdin()).lines()`, deserialize each line into a `RoomState`
+struct, call the existing mesh write.
+
+- Newline is the record separator; one line is exactly one document. Same convention the
+  existing serial reader uses, so parsing logic barely changes.
+- Backpressure is free. If Rust falls behind, the pipe buffer fills and Python blocks on
+  its next print. At 2 Hz and about 700 bytes per document, nowhere near the 64 KB buffer.
+- Lifecycle is coupled on purpose. Python exiting gives Rust end-of-file; Rust dying
+  kills Python on its next write. Failure is loud, which is what a demo wants.
+- Bad lines must never crash the loop. Count them and print the first three verbatim.
+  This is also the fix for the unparseable-frames bug below: the current code counts
+  without showing, so the cause is unknown.
+- Only one process can hold a serial port. Python owns `/dev/ttyACM0` now, so the Rust
+  node's serial path must be off, not merely unused.
+
+**Laptop side, Axum server.** `AppState { room: Arc<RwLock<Option<RoomState>>> }`, a
+`GET /api/room` handler returning the document as JSON or 503 before the first sync, and
+`ServeDir::new("dist").not_found_service(ServeFile::new("dist/index.html"))` as the
+fallback service for the single-port setup. A separate Tokio task subscribes to mesh
+updates and replaces the value in the lock.
+
+Rust struct fields must mirror the room document exactly, including that `wander` is
+signed and can be slightly negative while `excess` clamps at zero.
+
+Cargo deps: `axum = "0.7"`, `tower-http = { version = "0.5", features = ["fs"] }`,
+`serde` with `derive`, `serde_json`, `tokio` with `full`, `anyhow`.
+
+## The Rx firmware detector (csi_recv_slave)
+
+Folded in from the former `docs/FIRMWARE_NOTES.md`, deleted 2026-08-26. The full 585-line
+original is recoverable with
+`git show 9faf44f:examples/wifi_motion/docs/FIRMWARE_NOTES.md`. General Channel State
+Information (CSI) theory, the chip-family forks, and gain compensation are already
+covered in the sections above. What follows is the part specific to this project,
+verified on hardware 2026-08-13.
+
+### Multi-peer wiring
+
+Three pieces, all required together:
+
+- `esp_radar_new_peer(mac, &handle)` once per transmitter, called after
+  `esp_radar_init()` and **before** `esp_radar_start()`. Start allocates ring buffers for
+  every peer it finds.
+- `dec_config.wifi_radar_cb_ex` instead of `wifi_radar_cb`. Only the `_ex` form carries
+  the source MAC, and without it there is no way to tell two links apart.
+- `csi_config.filter_mac` left at its broadcast default. Setting it selects a single
+  transmitter, the opposite of what multiple links need.
+
+`esp_radar_init()` always creates a default peer from `filter_mac`, so leaving it
+broadcast leaves a catch-all peer registered. It cannot be removed, exact-match peers win
+over it so it never steals a real link's frames, but it does absorb every other frame on
+the channel and run a full detection pipeline over ambient Wi-Fi. That is the source of
+the `Timestamp delta out of range` chatter in normal operation. `wifi_radar_cb_ex` fires
+for it too, so the callback must drop MACs it does not recognise.
+
+Debugging tip: `First frame detected (peer=...)` names the peer. If that only ever prints
+`ff:ff:ff:ff:ff:ff`, the MAC table does not match what the transmitters are sending.
+Check each board's boot line rather than guessing.
+
+### Calibration lead-in
+
+`esp_radar_train_stop_ex()` returns two thresholds derived very differently.
+`wander_threshold` is a mean and is well behaved. `jitter_threshold` is a running
+maximum and only ever increases, so any disturbance during training raises it
+permanently. Calibration starting the instant you press the button records you walking
+out. Observed results were 0.350 then 0.091 against a link that actually sits at 0.004
+to 0.012, which made `moving` arithmetically unreachable.
+
+Hence the three-phase pass, `CALIB_IDLE` to `CALIB_LEADIN` to `CALIB_TRAINING`. The
+lead-in exits on two conditions, the countdown finishing and `all_links_alive()`. A bare
+timer starts training into a dead link on a cold boot, where the first CSI frame does not
+arrive for about 600 ms. Capped at `CALIB_LEADIN_MAX_SECONDS` so one dead transmitter
+delays calibration rather than blocking it.
+
+### wander is not restorable from NVS
+
+The most surprising limitation. `wander` is the minimum distance from the current
+waveform to up to 10 reference waveforms recorded during training. Those references live
+in `peer->cal`, allocated only inside `esp_radar_train_start_ex()` and never persisted.
+
+On any boot that restores thresholds from non-volatile storage (NVS) and skips
+calibration, `peer->cal` is `NULL` and **`wander` reads exactly 0.000000 forever**.
+Presence silently degrades to jitter only.
+
+This failure is invisible from outside. The boot banner prints valid thresholds with no
+warning, links report `alive:1`, `PRESENCE:` lines keep flowing at 10 Hz, and `present`
+still toggles. The only symptom is a `wander` of exactly zero.
+
+So: press **BOOT** after every reboot, or make calibration unconditional. Anything that
+resets the board triggers it, including a host opening the serial port, since DTR/RTS
+assertion on USB Serial/JTAG can reset the chip.
+
+### Rate, and why 20 Hz breaks detection
+
+`esp-radar` treats `csi_recv_interval` (default 10 ms) as a declared rate, not a
+decimator. Nothing throttles incoming frames; the value only sizes the detection window:
+
+```
+handle_window = (csi_handle_time / csi_recv_interval) * 2 = (200 / 10) * 2 = 40
+```
+
+A window is released at 400 ms or 20 frames, then discarded if it holds fewer than 13
+frames. At 20 Hz, 400 ms is 8 frames, so every window is thrown away, the radar callback
+never fires, `wander` and `jitter` stay at 0.0, and calibration collects nothing. The
+floor is about 33 Hz to clear the size check and about 50 Hz for the clean path.
+Separately, `strict_ts_limit` is 100 ms, so at 20 Hz a single dropped frame clears the
+window outright.
+
+If the rate ever has to come down, `csi_recv_interval` must come up to match. 50 Hz pairs
+with `csi_config.csi_recv_interval = 20`. Changing one without the other reproduces the
+failure above.
+
+Serial bandwidth is not the constraint it once was. `csi_recv_slave` sends two floats and
+two booleans per link at 10 Hz, roughly 2.5 KB/s. The raw CSV path in `csi_recv_rx` is a
+different story: at 100 Hz with two transmitters it is about 260 KB/s and drops bytes, so
+power a transmitter down before reflashing the receiver with the diagnostic build.
+
+### Two more traps
+
+`RADAR_WINDOW_LEN` counts radar updates, not packets. The callback fires once per window
+flush, roughly every 10 frames, about 10 Hz at a 100 Hz transmit rate. It is set to 10,
+so the smoothing window is about 1 second.
+
+The `*_sensitivity` multipliers are named for what they do but not scaled for it. The
+test is `value * sensitivity > threshold`, so it trips when `value > threshold /
+sensitivity`. `0.20` means trigger at 5x the calibrated baseline, and a larger
+sensitivity lowers the bar. They are also persisted, seeded at `app_main()` then
+overwritten from the stored blob, so a reflash keeps the old value. Changing a default
+needs `idf.py erase-flash`, which also clears the thresholds and forces a recalibration.
+
+The thresholds are not in the `PRESENCE:` line, so a host cannot tell how close a metric
+came to tripping, only whether it did. They are logged at boot and after each calibration
+pass. Adding them to the JSON is tempting and cheap, but the line shape is a consumed
+interface with more than one parser on the other end.
+
+## Status
+
+Done:
+
+- ESP firmware. **All four transmitters are flashed and confirmed visible to the Rx.**
+  The Rx firmware was modified to handle the two additional nodes. This retires the
+  biggest hardware risk in the project.
+- Pi running `peat-room-node`, parsing and storing verdicts
+- Laptop joined to the peat mesh in WSL2, syncing state
+- `room_locate.py`, `record.py`, `tune.py`, `config.json` with all nine `spots` filled in
+
+Not done:
+
+- No real recorded data. Data collection did not happen 2026-08-26 as planned.
+- The Python tooling has been verified only in a sandbox against synthetic data and has
+  **never run on the Pi or against real hardware**.
+- HTTP route on the laptop peat node. Not started.
+- React dashboard. Not started.
+- Presentation and end-of-internship documentation.
+
+Known bugs:
+
+- **`PRESENCE:` prefix versus the Python parsers.** `room_locate.py` and `record.py` both
+  reject any line not starting with `{`, so every real frame is dropped. See Data shapes
+  above. This will silently ruin a capture session and is the first thing to fix.
+- `peat-room-node` intermittently reports unparseable frames ("101 unparseable frame(s)
+  so far"). Prime suspect is ESP-IDF log output interleaving with JSON on the same USB
+  serial port. Unverified. Fix direction: make the parser print bad lines verbatim
+  instead of only counting them.
+
+All error numbers so far, about 1.26 m mean, come from a synthetic capture with an
+invented disturbance model. They prove the tuner runs. They are **not** a prediction of
+real accuracy and must not be quoted as a result.
+
+## Open decisions
+
+Settled 2026-08-26: coordinate orientation, Tx3 and Tx4 position, single-port versus
+two-port, polling over WebSockets, and that `peat-transport` is not used.
+
+1. **Which MAC is Tx3 and which is Tx4.** `g_tx_macs` in `csi_recv_slave/main/app_main.c`
+   lists `1a:00:00:00:3d:a8`, `1a:00:00:00:3d:d4`, `1a:00:00:00:c9:74`,
+   `1a:00:00:00:c9:60` in link order, but whether index 2 is the board at (0.51, 2.64)
+   has not been confirmed physically. `config.json` still holds `REPLACE:WITH:TX3:MAC`
+   and `REPLACE:WITH:TX4:MAC` until it is. Confirm by standing next to one board with
+   `room_locate.py --serial` running and watching which MAC's `wander` climbs. Getting
+   this backwards mirrors those two links across the Y axis and reads as a bad estimator.
+2. **Fewer than three live links.** Options: dashboard warning, or the locator refuses to
+   report occupancy. Related limitation: all four links dying is indistinguishable from
+   an empty room, so a loose USB cable reads as nobody home.
+3. **Frame rate.** 100 Hz per transmitter on channel 11, untested with four running.
+   Adding a frames-per-second counter per link to the Rx JSON would show whether
+   collisions cause loss. Lowering to 50 Hz costs a re-tune of esp-radar thresholds, so
+   measure before changing, and read the rate section above first.
+4. **`confidence_radius` defect.** It divides by the configured transmitter count, not
+   the live count, so with a dead link the circle reads slightly too confident. Belongs
+   in the writeup either way.
+
+## Gaps
+
+Never verified, worth filling in early:
+
+- The `peat-room-node` source has never been read. Where does it live, and can Claude
+  Code access it?
+- Whether `rssi` on the Tx3 and Tx4 links reads stronger than about -35 dBm now that
+  those nodes sit only about 55 inches from the Rx. Saturation would flatten the
+  variation the algorithm depends on.
+- Which peat version is pinned, and the exact commands used to launch the nodes on the Pi
+  and in WSL2.
+
+## Schedule
+
+About 52 clocked hours left, working off the clock as needed. Last day is Friday
+2026-09-04. Presentation Tuesday 2026-09-01. Data collection slipped one day from
+Wed Aug 26, so everything below moved with it and the weekend absorbs the slip.
+
+- Wed Aug 26: done. Flashed Tx3 and Tx4, confirmed four links. Collection did not happen.
+- Thu Aug 27: fix the `PRESENCE:` parsing, set up the Pi, record the labeled dataset
+- Fri Aug 28: tune against real data, write position into peat, add the HTTP route
+- Sat Aug 29: React dashboard, polling, dot plus error circle plus raw link panel
+- Sun Aug 30: screen-record a working demo as insurance, build and rehearse the deck
+- Mon Aug 31: buffer for whatever broke, write the results section
+- Tue Sep 1: presentation
+- Wed to Fri Sep 2-4: documentation
+
+Cut order if behind: error circle becomes a fixed radius, then the estimator falls back
+to lighting up the nearest taped spot instead of a continuous dot, then the dashboard
+drops the raw link panel. Never cut the data collection session, because without it
+there is a demo but no conclusion.

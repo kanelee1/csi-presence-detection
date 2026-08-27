@@ -48,10 +48,16 @@ static const char *TAG = "csi_recv_slave";
 
 /* Transmitters this receiver listens to, in link order. Link N is g_tx_macs[N].
  * These are the MACs csi_send_tx derives from each board's factory MAC and logs at
- * boot -- if a link never goes alive, check these against what that board printed. */
+ * boot -- if a link never goes alive, check these against what that board printed.
+ *
+ * Order only decides the link index in log lines; the radar callback and the Pi both
+ * match on MAC. Keep it matching the physical layout so a noisy link is easy to find.
+ * Adding a row is the whole job -- LINK_COUNT and every loop below follow it. */
 static const uint8_t g_tx_macs[][6] = {
     {0x1a, 0x00, 0x00, 0x00, 0x3d, 0xa8},
-    {0x1a, 0x00, 0x00, 0x00, 0x3d, 0xd4}
+    {0x1a, 0x00, 0x00, 0x00, 0x3d, 0xd4},
+    {0x1a, 0x00, 0x00, 0x00, 0xc9, 0x74},
+    {0x1a, 0x00, 0x00, 0x00, 0xc9, 0x60}
 };
 
 #define LINK_COUNT                  (sizeof(g_tx_macs) / sizeof(g_tx_macs[0]))
@@ -78,8 +84,12 @@ static const uint8_t g_tx_macs[][6] = {
 #define CALIB_LEADIN_SECONDS        15
 
 /* Cap on the lead-in when a link never comes alive. Past this, training starts anyway
- * and says so -- one dead transmitter should not stall calibration forever. */
-#define CALIB_LEADIN_MAX_SECONDS    30
+ * and says so -- one dead transmitter should not stall calibration forever.
+ *
+ * Kept well clear of CALIB_LEADIN_SECONDS because the wait is for *every* link, so the
+ * chance of one being slow to come up rises with each transmitter added. Giving up
+ * early costs a whole wasted training pass; waiting costs seconds. */
+#define CALIB_LEADIN_MAX_SECONDS    45
 
 /* BOOT button. Note it cannot be sampled at startup to mean "recalibrate": holding
  * GPIO0 low through reset puts the chip in download mode and no firmware runs at
@@ -88,7 +98,10 @@ static const uint8_t g_tx_macs[][6] = {
 
 #define NVS_NAMESPACE               "presence"
 
-#define REPORT_BUF_LEN              768
+/* Derived from LINK_COUNT, not fixed: the header is ~100 bytes and each link ~130.
+ * An overflow drops the entire line rather than truncating it (see report_once), so a
+ * buffer that merely happens to fit today goes silent the moment a board is added. */
+#define REPORT_BUF_LEN              (128 + LINK_COUNT * 160)
 
 /* Per-link detection state. One of these per transmitter. */
 typedef struct {
@@ -387,6 +400,12 @@ static void calibration_train_start(void)
     size_t started = 0;
 
     for (size_t i = 0; i < LINK_COUNT; i++) {
+        /* NULL when radar_init() could not register the peer. Skipped explicitly so the
+         * console shows the registration failure once, not a training error every pass. */
+        if (!g_peers[i]) {
+            continue;
+        }
+
         esp_err_t err = esp_radar_train_start_ex(g_peers[i]);
 
         if (err != ESP_OK) {
@@ -423,6 +442,11 @@ static void calibration_finish(void)
     for (size_t i = 0; i < LINK_COUNT; i++) {
         float wander_threshold = 0.0f;
         float jitter_threshold = 0.0f;
+
+        /* Unregistered peer -- never trained, so there is nothing to stop or store. */
+        if (!g_peers[i]) {
+            continue;
+        }
 
         esp_err_t err = esp_radar_train_stop_ex(g_peers[i], &wander_threshold, &jitter_threshold);
 
@@ -625,7 +649,18 @@ static void radar_init(void)
      * Registered before esp_radar_start(), which then allocates buffers for every
      * peer it finds. */
     for (size_t i = 0; i < LINK_COUNT; i++) {
-        ESP_ERROR_CHECK(esp_radar_new_peer(g_tx_macs[i], &g_peers[i]));
+        esp_err_t err = esp_radar_new_peer(g_tx_macs[i], &g_peers[i]);
+
+        /* Logged rather than ESP_ERROR_CHECK'd. The two ways this fails are a full peer
+         * table (esp-radar has 16 slots, one already spent on the wildcard peer
+         * esp_radar_init() leaves behind) and a duplicate MAC in g_tx_macs. Aborting
+         * turns either into a boot loop with nothing on the console explaining it,
+         * whereas the remaining links work fine without this one. */
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "link %u (" MACSTR "): esp_radar_new_peer failed: %s",
+                     (unsigned)i, MAC2STR(g_tx_macs[i]), esp_err_to_name(err));
+            g_peers[i] = NULL;
+        }
     }
 }
 
