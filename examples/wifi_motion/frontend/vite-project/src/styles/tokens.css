@@ -1,0 +1,26 @@
+:root {
+  /* surfaces */
+  --bg: #000000;
+  --line: #333333;
+  --head: #1c1c1c;
+  --hover: #0d0d0d;
+  --rule: #141414;
+
+  /* text */
+  --fg: #d8d8d8;
+  --dim: #6e6e6e;
+  --dimmer: #4a4a4a;
+
+  /* state */
+  --green: #22c522;
+  --cyan: #35a8c8;
+  --red: #e01b1b;
+  --amber: #c8951e;
+
+  /* map */
+  --wall: #2f4f8f;
+  --grid: #242424;
+  --spot: #3a3a3a;
+
+  --mono:  "Ubuntu Mono", monospace
+}
