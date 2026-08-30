@@ -54,9 +54,16 @@ export function createProjection(room: RoomConfig): Projection {
   }
 }
 
-/** Whole-metre gridline positions strictly inside the room, e.g. [1, 2, 3]. */
-export function gridLines(extentM: number): number[] {
+/**
+ * Interior gridline positions for an axis split into `cells` equal parts, in metres.
+ *
+ * evenDivisions(3.71, 4) gives [0.9275, 1.855, 2.7825].
+ *
+ * Splitting by fraction rather than by whole metres is what keeps every cell the same
+ * size. A one-metre grid on a 3.71 m wall leaves a ragged 0.71 m strip at the far end.
+ */
+export function evenDivisions(extentM: number, cells: number): number[] {
   const lines: number[] = []
-  for (let m = 1; m < extentM; m += 1) lines.push(m)
+  for (let i = 1; i < cells; i += 1) lines.push((extentM * i) / cells)
   return lines
 }

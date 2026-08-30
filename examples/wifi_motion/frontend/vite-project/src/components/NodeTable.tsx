@@ -14,7 +14,7 @@ interface NodeTableProps {
 
 export function NodeTable({ links }: NodeTableProps) {
   return (
-    <Panel title="TX NODES" note="per-link readings from the receiver">
+    <Panel title="TX NODES">
       <div className={styles.wrap}>
         <table className={styles.table}>
           <thead>

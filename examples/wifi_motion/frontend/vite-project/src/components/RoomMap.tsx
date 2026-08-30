@@ -22,7 +22,7 @@ export function RoomMap({ doc, updatedAt }: RoomMapProps) {
   const position = doc?.position
 
   return (
-    <Panel title="ROOM MAP" note="metres · origin at the Rx wall">
+    <Panel title="ROOM MAP">
       <div className={styles.body}>
         <div className={styles.sub}>
           <Field
@@ -45,8 +45,12 @@ export function RoomMap({ doc, updatedAt }: RoomMapProps) {
         <svg
           className={styles.plan}
           viewBox={projection.viewBox}
-          // Capped at its natural size so map text renders about 1:1 with page text.
-          style={{ maxWidth: projection.width }}
+          /*
+           * Natural size, shrinking only when the column is too narrow. Giving the
+           * element a real width (rather than 100%) is also what lets the two-column
+           * layout in App.module.css measure the map panel and size its column to it.
+           */
+          style={{ width: projection.width, maxWidth: '100%' }}
           role="img"
           aria-label={
             position
@@ -60,7 +64,6 @@ export function RoomMap({ doc, updatedAt }: RoomMapProps) {
         </svg>
 
         <div className={styles.foot}>
-          <span>{position ? '' : 'no position in the current document'}</span>
           <span>{updatedAt ? clock(updatedAt) : 'waiting for first document'}</span>
         </div>
       </div>

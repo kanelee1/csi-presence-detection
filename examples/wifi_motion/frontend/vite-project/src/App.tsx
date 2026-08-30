@@ -1,3 +1,4 @@
+import { EventLog } from './components/EventLog'
 import { NodeTable } from './components/NodeTable'
 import { RoomMap } from './components/RoomMap'
 import { ScenarioSwitcher } from './components/ScenarioSwitcher'
@@ -12,8 +13,15 @@ export default function App() {
   return (
     <div className={styles.app}>
       <TopBar doc={doc} error={error} />
-      <RoomMap doc={doc} updatedAt={updatedAt} />
-      <NodeTable links={doc?.links ?? []} />
+
+      <div className={styles.row}>
+        <RoomMap doc={doc} updatedAt={updatedAt} />
+        <div className={styles.side}>
+          <NodeTable links={doc?.links ?? []} />
+          <EventLog />
+        </div>
+      </div>
+
       <ScenarioSwitcher />
     </div>
   )

@@ -16,7 +16,13 @@ export interface NodePlacement {
   kind: 'rx' | 'tx'
 }
 
-/** One of the nine taped ground-truth spots, for eyeballing the dot during the demo. */
+/**
+ * One of the nine taped ground-truth spots on the floor.
+ *
+ * Nothing on the map draws these any more. The data stays because it is the room's
+ * ground truth and the recording tools work in terms of it. Delete `spots` and this
+ * interface if you are sure the map will never show them again.
+ */
 export interface Spot {
   n: number
   x: number
@@ -28,6 +34,18 @@ export interface RoomConfig {
   widthM: number
   /** Short dimension, along Y. */
   heightM: number
+  /**
+   * Grid cells across and down. The map splits the room into this many equal parts on
+   * each axis, so every cell is the same size. A whole-metre grid cannot be: 3.71 by
+   * 2.64 leaves ragged strips against the far walls.
+   *
+   * 4 by 3 gives cells of 0.93 by 0.88 m, about as square as this room allows. Exact
+   * squares are impossible without distorting the room, because 3.71 / 2.64 is not a
+   * ratio of small whole numbers. Setting 4 by 4 instead puts the lines through the
+   * taped spot rows and columns, at the cost of visibly taller cells.
+   */
+  gridCols: number
+  gridRows: number
   nodes: NodePlacement[]
   spots: Spot[]
 }
@@ -40,6 +58,9 @@ export interface RoomConfig {
 export const ROOM: RoomConfig = {
   widthM: 3.71,
   heightM: 2.64,
+
+  gridCols: 4,
+  gridRows: 3,
 
   nodes: [
     { id: 'RX', mac: null, x: 0.0, y: 1.32, kind: 'rx' },

@@ -44,7 +44,6 @@ const MESH: MeshInfo = {
   peers: 1,
   connected: true,
   sourceNode: 'pi-room-a',
-  schema: 1,
 }
 
 /** Occupant toward the far corner, TX1 and TX2 dominating. */
