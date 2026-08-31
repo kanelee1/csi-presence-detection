@@ -22,8 +22,7 @@
   --grid: #242424;
 
   /*
-   * Fragment Mono is loaded from Google Fonts in index.html. It is a single-weight
-   * family: 400 only. Asking for a heavier weight gets a synthesised bold, so weight is
+   * Fragment Mono is loaded from Google Fonts in index.html. It is a single-weig  * family: 400 only. Asking for a heavier weight gets a synthesised bold, so weight is
    * not a usable way to build hierarchy here. Use colour and letter-spacing instead.
    */
   --mono: "Fragment Mono", ui-monospace, Consolas, monospace;

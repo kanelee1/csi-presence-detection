@@ -18,7 +18,6 @@ export function TopBar({ doc, error }: TopBarProps) {
       <Field label="ROOM" value={doc?.roomId ?? '—'} tone={doc ? 'info' : 'muted'} />
       <Field label="SOURCE" value={mesh?.sourceNode ?? '—'} tone={mesh ? 'info' : 'muted'} />
       <Field label="NODE ID" value={mesh ? shortId(mesh.nodeId) : '—'} />
-      <Field label="PEER ID" value={mesh?.peerId ? shortId(mesh.peerId) : '—'} />
       <Field label="PEERS" value={mesh?.peers ?? '—'} />
       <Field
         label="CONNECTED"

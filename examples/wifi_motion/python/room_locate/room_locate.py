@@ -42,6 +42,11 @@ class Link:
     jitter: float
     rssi: int
     alive: bool
+    # The firmware's own verdicts. Nothing in the estimator reads these; they are carried
+    # through to the document so a dashboard can show what the Rx thought, next to what
+    # the locator decided. Default False so older captures still parse.
+    present: bool = False
+    moving: bool = False
 
 
 @dataclass(frozen=True)
@@ -172,6 +177,8 @@ def _link_json(link: Link | None, excess: float, weight: float) -> dict:
     """A missing link reports alive=false rather than vanishing from the document."""
     return {
         "alive": bool(link and link.alive),
+        "present": bool(link and link.present),
+        "moving": bool(link and link.moving),
         "wander": round(link.wander, 6) if link else 0.0,
         "rssi": link.rssi if link else 0,
         "excess": round(excess, 6),
@@ -301,14 +308,30 @@ class Locator:
 
 # ---------------------------------------------------------------- edges
 
+# The Rx tags every JSON line with this so it survives sharing a console with ordinary
+# ESP-IDF logs. Built by the snprintf block at the end of csi_recv_slave/main/app_main.c.
+# record.py carries its own copy; the two must agree.
+PRESENCE_PREFIX = "PRESENCE:"
+
+
+def split_presence(line: str) -> tuple[str, str]:
+    """Split an Rx line into its prefix and its JSON body.
+
+    Returns ("", line) for a line with no prefix, so bare JSON and captures recorded
+    before the prefix existed still parse.
+    """
+    if line.startswith(PRESENCE_PREFIX):
+        return PRESENCE_PREFIX, line[len(PRESENCE_PREFIX) :].lstrip()
+    return "", line
+
 
 def parse_line(line: str, config: Config) -> Frame | None:
     """Returns None on anything unusable. Never raises."""
-    line = line.strip()
-    if not line or not line.startswith("{"):
+    _, body = split_presence(line.strip())
+    if not body or not body.startswith("{"):
         return None
     try:
-        raw = json.loads(line)
+        raw = json.loads(body)
         links = tuple(
             Link(
                 mac=item["mac"],
@@ -316,6 +339,8 @@ def parse_line(line: str, config: Config) -> Frame | None:
                 jitter=float(item.get("jitter", 0.0)),
                 rssi=int(item.get("rssi", 0)),
                 alive=bool(item.get("alive", 1)),
+                present=bool(item.get("present", 0)),
+                moving=bool(item.get("moving", 0)),
             )
             for item in raw["links"]
             if item.get("mac") in config.tx

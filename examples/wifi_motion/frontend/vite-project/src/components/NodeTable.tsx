@@ -22,8 +22,6 @@ export function NodeTable({ links }: NodeTableProps) {
               <th>MAC</th>
               <th>ROLE</th>
               <th>ALIVE</th>
-              <th>PRESENT</th>
-              <th>MOVING</th>
               <th className={styles.num}>WANDER</th>
               <th className={styles.num}>EXCESS</th>
               <th className={styles.num}>WEIGHT</th>
@@ -36,8 +34,6 @@ export function NodeTable({ links }: NodeTableProps) {
                 <td>{link.mac}</td>
                 <td>{roleForMac(link.mac)}</td>
                 <td className={link.alive ? styles.good : styles.bad}>{bool(link.alive)}</td>
-                <td className={link.present ? styles.good : styles.off}>{bool(link.present)}</td>
-                <td className={link.moving ? styles.good : styles.off}>{bool(link.moving)}</td>
                 <td className={styles.num}>{decimal(link.wander)}</td>
                 <td className={styles.num}>{decimal(link.excess)}</td>
                 <td className={styles.num}>{percent(link.weight)}</td>
@@ -53,7 +49,7 @@ export function NodeTable({ links }: NodeTableProps) {
 
             {links.length === 0 ? (
               <tr>
-                <td className={styles.empty} colSpan={9}>
+                <td className={styles.empty} colSpan={7}>
                   no links in the current document
                 </td>
               </tr>

@@ -17,10 +17,13 @@ export interface LinkStatus {
   mac: string
   /** Firmware liveness flag for this link. */
   alive: boolean
-  /** Firmware static-presence verdict. */
-  present: boolean
-  /** Firmware motion verdict. */
-  moving: boolean
+  /*
+   * The firmware also sends `present` and `moving`, and they are deliberately not here.
+   * room_locate.py drops them, nothing downstream reads them, and they are thresholded
+   * versions of `wander` with the threshold left out of the document. `moving` rides on
+   * jitter, which the firmware recomputes at 10 Hz, so polling at 2 Hz would sample it
+   * more or less at random. Both are still in every record.py capture.
+   */
   /** Raw CSI deviation. Can sit slightly below the baseline, so it can be negative. */
   wander: number
   /** wander minus this link's empty-room baseline, clamped at zero. */
@@ -43,8 +46,12 @@ export interface Position {
 export interface MeshInfo {
   /** This node's Ed25519 id, hex. Shown truncated. */
   nodeId: string
-  /** Id of the peer the current document arrived from, if the backend reports one. */
-  peerId: string | null
+  /*
+   * There is deliberately no peer id here. The mesh reconciles state rather than sending
+   * messages, so a synced document carries no record of which peer delivered it. If the
+   * provenance of a document is ever wanted, the publishing node has to stamp its own id
+   * into the payload; it cannot be recovered on this side.
+   */
   /** Count of currently connected peers. */
   peers: number
   connected: boolean

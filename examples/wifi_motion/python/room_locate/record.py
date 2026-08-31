@@ -25,8 +25,24 @@ import threading
 import time
 
 
+# The Rx tags every JSON line with this so it survives sharing a console with ordinary
+# ESP-IDF logs. room_locate.py carries its own copy; the two must agree.
+PRESENCE_PREFIX = "PRESENCE:"
+
+
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def split_presence(line: str) -> tuple[str, str]:
+    """Split an Rx line into its prefix and its JSON body.
+
+    Returns ("", line) for a line with no prefix, so this keeps working if the firmware
+    ever stops tagging its output.
+    """
+    if line.startswith(PRESENCE_PREFIX):
+        return PRESENCE_PREFIX, line[len(PRESENCE_PREFIX) :].lstrip()
+    return "", line
 
 
 def read_console(commands: "queue.Queue[str]") -> None:
@@ -86,13 +102,17 @@ def main() -> None:
             if not line or paused:
                 continue
 
-            if spot is not None and line.startswith("{"):
-                try:
-                    body = json.loads(line)
-                    body["spot"] = spot
-                    line = json.dumps(body, separators=(",", ":"))
-                except ValueError:
-                    pass  # unparseable lines are recorded verbatim, on purpose
+            if spot is not None:
+                # The prefix is put back exactly as found, so a capture stays a faithful
+                # record of the serial stream and replays through the same parser.
+                prefix, text = split_presence(line)
+                if text.startswith("{"):
+                    try:
+                        body = json.loads(text)
+                        body["spot"] = spot
+                        line = prefix + json.dumps(body, separators=(",", ":"))
+                    except ValueError:
+                        pass  # unparseable lines are recorded verbatim, on purpose
 
             out.write(line + "\n")
             out.flush()

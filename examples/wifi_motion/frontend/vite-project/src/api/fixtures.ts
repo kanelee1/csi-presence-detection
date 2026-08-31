@@ -21,26 +21,15 @@ function link(
   excess: number,
   weight: number,
   rssi: number,
-  flags: { alive?: boolean; present?: boolean; moving?: boolean } = {},
+  alive = true,
 ): LinkStatus {
-  return {
-    mac,
-    alive: flags.alive ?? true,
-    present: flags.present ?? false,
-    moving: flags.moving ?? false,
-    wander,
-    excess,
-    weight,
-    rssi,
-  }
+  return { mac, alive, wander, excess, weight, rssi }
 }
 
-const dead = (mac: string): LinkStatus =>
-  link(mac, 0, 0, 0, 0, { alive: false, present: false, moving: false })
+const dead = (mac: string): LinkStatus => link(mac, 0, 0, 0, 0, false)
 
 const MESH: MeshInfo = {
   nodeId: '5c3skgheoi32fj3940a71b2c8d5e6f0918273645a9b0c1d2e3f4a5b6c7d8e958cc',
-  peerId: '8f3ca19d4b7e2c60d5a819f3e7b2c4d60a1b2c3d4e5f60718293a4b5c6d7e8f90',
   peers: 1,
   connected: true,
   sourceNode: 'pi-room-a',
@@ -53,8 +42,8 @@ export const occupied: RoomDoc = {
   occupied: true,
   position: { x: 2.35, y: 1.05, radius: 0.55 },
   links: [
-    link(MAC.tx1, 0.014103, 0.010954, 0.34, -52, { present: true }),
-    link(MAC.tx2, 0.020714, 0.017565, 0.55, -49, { present: true, moving: true }),
+    link(MAC.tx1, 0.014103, 0.010954, 0.34, -52),
+    link(MAC.tx2, 0.020714, 0.017565, 0.55, -49),
     link(MAC.tx3, 0.003812, 0.000663, 0.02, -37),
     link(MAC.tx4, 0.006901, 0.003752, 0.09, -44),
   ],
@@ -69,8 +58,8 @@ export const occupiedFar: RoomDoc = {
   links: [
     link(MAC.tx1, 0.005204, 0.002055, 0.07, -52),
     link(MAC.tx2, 0.004417, 0.001268, 0.04, -49),
-    link(MAC.tx3, 0.026308, 0.023159, 0.71, -37, { present: true, moving: true }),
-    link(MAC.tx4, 0.008613, 0.005464, 0.18, -44, { present: true }),
+    link(MAC.tx3, 0.026308, 0.023159, 0.71, -37),
+    link(MAC.tx4, 0.008613, 0.005464, 0.18, -44),
   ],
 }
 
@@ -95,12 +84,12 @@ export const linkDown: RoomDoc = {
   occupied: true,
   position: { x: 2.35, y: 1.05, radius: 0.78 },
   links: [
-    link(MAC.tx1, 0.014103, 0.010954, 0.37, -52, { present: true }),
-    link(MAC.tx2, 0.020714, 0.017565, 0.61, -49, { present: true, moving: true }),
+    link(MAC.tx1, 0.014103, 0.010954, 0.37, -52),
+    link(MAC.tx2, 0.020714, 0.017565, 0.61, -49),
     link(MAC.tx3, 0.003812, 0.000663, 0.02, -37),
     dead(MAC.tx4),
   ],
-  mesh: { ...MESH, peers: 0, connected: false, peerId: null },
+  mesh: { ...MESH, peers: 0, connected: false },
 }
 
 export const SCENARIOS = { occupied, occupiedFar, empty, linkDown }
