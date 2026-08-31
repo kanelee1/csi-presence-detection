@@ -1,0 +1,35 @@
+.field {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.label {
+  color: var(--dim);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+}
+
+.value {
+  color: var(--fg);
+}
+
+.default {
+  color: var(--fg);
+}
+.good {
+  color: var(--green);
+}
+.bad {
+  color: var(--red);
+}
+.warn {
+  color: var(--amber);
+}
+.info {
+  color: var(--cyan);
+}
+.muted {
+  color: var(--dimmer);
+}

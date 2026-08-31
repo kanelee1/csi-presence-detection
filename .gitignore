@@ -44,6 +44,10 @@
 
 # Kernel Module Compile Results
 *.mod*
+# `*.mod*` above also matches *.module.css, which silently kept every CSS Module in
+# examples/wifi_motion/frontend out of the repo and left the frontend unbuildable on a
+# fresh clone. Later rules win, so this puts them back.
+!*.module.css
 *.cmd
 .tmp_versions/
 modules.order

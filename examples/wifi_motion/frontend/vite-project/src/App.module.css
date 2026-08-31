@@ -1,0 +1,39 @@
+.app {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 1600px;
+  margin: 0 auto;
+}
+
+/*
+ * Map beside the right-hand column. Stacked by default so narrow windows still work.
+ */
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+/*
+ * Node table on top at its natural height, event log filling the rest. The column
+ * stretches to the map's height, which is what lets the log claim the leftover space.
+ */
+.side {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+/*
+ * Side by side once the window can hold the map at full size next to a table worth
+ * reading. The first column is `auto`, so it measures the map panel and takes exactly
+ * the width the projection asks for; the table gets everything left over and scrolls
+ * inside its own container when nine columns do not fit.
+ */
+@media (min-width: 1240px) {
+  .row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+}

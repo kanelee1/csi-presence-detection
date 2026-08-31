@@ -1,0 +1,65 @@
+.wrap {
+  overflow-x: auto;
+}
+
+.table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+}
+
+.table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--dim);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.table td {
+  padding: 7px 10px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--rule);
+}
+
+.table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.table tbody tr:hover td {
+  background: var(--hover);
+}
+
+.num {
+  text-align: right;
+}
+
+/*
+ * Deliberate: `.dead td` is more specific than the `.good` / `.bad` classes on the cells,
+ * so a dead node's whole row greys out instead of showing one red cell inside a grey row.
+ * Raising the specificity of .bad would undo that.
+ */
+.dead td {
+  color: var(--dimmer);
+}
+
+.good {
+  color: var(--green);
+}
+.bad {
+  color: var(--red);
+}
+.warn {
+  color: var(--amber);
+}
+.off {
+  color: var(--dimmer);
+}
+
+.empty {
+  color: var(--dimmer);
+  text-align: center;
+}

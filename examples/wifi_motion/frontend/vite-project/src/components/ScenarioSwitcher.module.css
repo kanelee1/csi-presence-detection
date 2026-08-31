@@ -1,0 +1,43 @@
+/* Sits in the page flow below the table, so it never covers a row. */
+.switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  background: var(--head);
+  border: 1px solid var(--line);
+}
+
+.label {
+  color: var(--dim);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+}
+
+.on,
+.off {
+  font-family: inherit;
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+  background: transparent;
+  border: 1px solid currentColor;
+}
+
+.on {
+  color: var(--green);
+}
+
+.off {
+  color: var(--dimmer);
+}
+
+.off:hover {
+  color: var(--fg);
+}
+
+.on:focus-visible,
+.off:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}

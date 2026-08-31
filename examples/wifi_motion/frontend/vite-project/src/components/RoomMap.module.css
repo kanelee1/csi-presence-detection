@@ -1,0 +1,25 @@
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+}
+
+.sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 24px;
+}
+
+/* Width comes from the projection, set inline in RoomMap.tsx. */
+.plan {
+  display: block;
+  height: auto;
+}
+
+.foot {
+  display: flex;
+  justify-content: flex-end;
+  color: var(--dimmer);
+  font-size: 11px;
+}

@@ -1,0 +1,17 @@
+.panel {
+  /* /* border: 1px solid var(--line);* */
+  background: var(--bg);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.head {
+  margin: 0;
+  padding: 7px 12px;
+  background: var(--head);
+  color: var(--dim);
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+}
