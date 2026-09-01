@@ -194,47 +194,58 @@ the network mid-demo freezes the dot, which is the proof the mesh does work.
 ### Room geometry
 
 Room is 146 inches (3.71 m) along X by 104 inches (2.64 m) along Y. Origin is the corner
-of the Rx wall, which is the **left** wall. X runs the long dimension, Y the short one.
-Landscape was chosen because the dashboard renders on a laptop screen and a 146x104
-canvas fills it naturally.
+nearest Tx1, on the wall **opposite** the Rx, so X = 3.71 is the Rx wall with the receiver
+halfway along it. X runs the long dimension, Y the short one. Landscape was chosen because
+the dashboard renders on a laptop screen and a 146x104 canvas fills it naturally.
 
-| Node | X (in) | Y (in) | X (m) | Y (m) |
-|---|---|---|---|---|
-| Rx + Pi | 0 | 52 | 0.00 | 1.32 |
-| Tx1 | 146 | 104 | 3.71 | 2.64 |
-| Tx2 | 146 | 0 | 3.71 | 0.00 |
-| Tx3 | 20 | 104 | 0.51 | 2.64 |
-| Tx4 | 20 | 0 | 0.51 | 0.00 |
-| Room extent | 146 | 104 | 3.71 | 2.64 |
+Confirmed physically 2026-08-31: every MAC below was read off the board it is taped to.
+That closes the old "which board is Tx3" question.
+
+| Node | MAC | X (in) | Y (in) | X (m) | Y (m) |
+|---|---|---|---|---|---|
+| Rx + Pi | none | 146 | 52 | 3.71 | 1.32 |
+| Tx1 | `1a:00:00:00:3d:a8` | 0 | 0 | 0.00 | 0.00 |
+| Tx2 | `1a:00:00:00:3d:d4` | 0 | 104 | 0.00 | 2.64 |
+| Tx3 | `1a:00:00:00:c9:60` | 126 | 104 | 3.20 | 2.64 |
+| Tx4 | `1a:00:00:00:c9:74` | 126 | 0 | 3.20 | 0.00 |
+| Room extent | | 146 | 104 | 3.71 | 2.64 |
+
+This order does not match `g_tx_macs` in `csi_recv_slave/main/app_main.c`, which lists
+`c9:74` before `c9:60`. That array only decides the link index in firmware log lines. The
+receiver, `room_locate.py` and the frontend all match on MAC, so the mismatch changes
+nothing. Do not "fix" it by editing one side alone.
+
+Tx1 and Tx2 sit flat against the far wall. Tx3 and Tx4 stand 126 inches along X, pulled
+20 inches in from the Rx wall so the receiver has room in the middle of it.
 
 Nine taped ground-truth spots, numbered in columns: 1, 2, 3 nearest the Rx wall, then
-4, 5, 6, then 7, 8, 9.
+4, 5, 6, then 7, 8, 9. Within a column the numbers run downwards, 1 at the top.
 
 ```
   Y
- 104  +---[Tx3]--------------------------[Tx1]+
-      |                                       |
-  78  |       1         4         7           |
-      |                                       |
-  52  [Rx]    2         5         8           |
-      |                                       |
-  26  |       3         6         9           |
-      |                                       |
-   0  +---[Tx4]--------------------------[Tx2]+
-      0    20  36.6      73.2     109.8    146   X
+ 104  +[Tx2]-------------------------------[Tx3]--+
+      |                                          |
+  78  |        7         4         1             |
+      |                                          |
+  52  |        8         5         2           [Rx]
+      |                                          |
+  26  |        9         6         3             |
+      |                                          |
+   0  +[Tx1]-------------------------------[Tx4]--+
+      0       36.6      73.2      109.8    126  146   X
 ```
 
 | Spot | X (in) | Y (in) | X (m) | Y (m) |
 |---|---|---|---|---|
-| 1 | 36.6 | 78.0 | 0.93 | 1.98 |
-| 2 | 36.6 | 52.0 | 0.93 | 1.32 |
-| 3 | 36.6 | 26.0 | 0.93 | 0.66 |
+| 1 | 109.8 | 78.0 | 2.79 | 1.98 |
+| 2 | 109.8 | 52.0 | 2.79 | 1.32 |
+| 3 | 109.8 | 26.0 | 2.79 | 0.66 |
 | 4 | 73.2 | 78.0 | 1.86 | 1.98 |
 | 5 | 73.2 | 52.0 | 1.86 | 1.32 |
 | 6 | 73.2 | 26.0 | 1.86 | 0.66 |
-| 7 | 109.8 | 78.0 | 2.79 | 1.98 |
-| 8 | 109.8 | 52.0 | 2.79 | 1.32 |
-| 9 | 109.8 | 26.0 | 2.79 | 0.66 |
+| 7 | 36.6 | 78.0 | 0.93 | 1.98 |
+| 8 | 36.6 | 52.0 | 0.93 | 1.32 |
+| 9 | 36.6 | 26.0 | 0.93 | 0.66 |
 
 All nodes mounted at the same height, around 1.2 m, antennas vertical. Deliberately no
 finer than a 3x3 grid, because expected error is on the order of a metre and a tighter
@@ -243,10 +254,15 @@ grid would measure nothing resolvable.
 **The two unit conventions must never coexist.** `config.json` is metres only. Inches
 appear only in physical setup notes like this one.
 
-**Why Tx3 and Tx4 moved from 49 to 20 inches.** A weighted average can only land inside
-the shape formed by the four transmitter positions. With Tx3 and Tx4 at 49 inches the
-column of spots nearest the Rx sat outside that shape and was unreachable no matter how
-the estimator was tuned. A synthetic tuning run confirmed it: error was worst on the row
+**The geometry lives in two files and nothing checks that they agree.**
+`python/room_locate/config.json` and `frontend/vite-project/src/config/room.ts` both hold
+the same node positions and the same nine spots. Change one, change the other.
+
+**Why Tx3 and Tx4 sit 20 inches off the Rx wall.** A weighted average can only land
+inside the shape formed by the four transmitter positions. With those two boards only 20
+inches from the far corners of the Rx wall, at X = 126 rather than X = 97, the column of
+spots nearest the Rx sat outside that shape and was unreachable no matter how the
+estimator was tuned. A synthetic tuning run confirmed it: error was worst on the row
 nearest the Rx and best on the far row, and the sweep picked `stretch = 1.0` because
 stretch pushes away from the Rx, which is the wrong direction for exactly the spots
 already worst. All nine spots now fall inside the transmitter box.
@@ -283,7 +299,7 @@ and are currently ignored.
 ### Room document (output of room_locate.py, input to peat-room-node)
 
 ```json
-{"room_id":"lab-room-1","t":14500,"occupied":true,"x":2.639,"y":3.71,"radius":0.25,"baseline":{"1a:00:00:00:3d:a8":0.003149},"links":{"1a:00:00:00:3d:a8":{"alive":true,"wander":-0.000107,"rssi":-50,"excess":0.0,"weight":0.0}}}
+{"room_id":"lab-room-1","t":14500,"occupied":true,"x":2.79,"y":1.98,"radius":0.25,"baseline":{"1a:00:00:00:3d:a8":0.003149},"links":{"1a:00:00:00:3d:a8":{"alive":true,"wander":-0.000107,"rssi":-50,"excess":0.0,"weight":0.0}}}
 ```
 
 One line per document, newline delimited, on stdout, about 2 per second.
@@ -663,6 +679,10 @@ Done:
 - Pi running `peat-room-node`, parsing and storing verdicts
 - Laptop joined to the peat mesh in WSL2, syncing state
 - `room_locate.py`, `record.py`, `tune.py`, `config.json` with all nine `spots` filled in
+- The `PRESENCE:` prefix bug in `room_locate.py` and `record.py`, fixed 2026-08-31. Both
+  strip the prefix before testing for JSON, so real frames now parse.
+- Room geometry confirmed against the physical room 2026-08-31 and written into both
+  `config.json` and the frontend's `config/room.ts`. No placeholder MACs remain.
 
 Not done:
 
@@ -675,9 +695,6 @@ Not done:
 
 Known bugs:
 
-- **`PRESENCE:` prefix versus the Python parsers.** `room_locate.py` and `record.py` both
-  reject any line not starting with `{`, so every real frame is dropped. See Data shapes
-  above. This will silently ruin a capture session and is the first thing to fix.
 - `peat-room-node` intermittently reports unparseable frames ("101 unparseable frame(s)
   so far"). Prime suspect is ESP-IDF log output interleaving with JSON on the same USB
   serial port. Unverified. Fix direction: make the parser print bad lines verbatim
@@ -689,24 +706,21 @@ real accuracy and must not be quoted as a result.
 
 ## Open decisions
 
-Settled 2026-08-26: coordinate orientation, Tx3 and Tx4 position, single-port versus
-two-port, polling over WebSockets, and that `peat-transport` is not used.
+Settled 2026-08-26: single-port versus two-port, polling over WebSockets, and that
+`peat-transport` is not used.
 
-1. **Which MAC is Tx3 and which is Tx4.** `g_tx_macs` in `csi_recv_slave/main/app_main.c`
-   lists `1a:00:00:00:3d:a8`, `1a:00:00:00:3d:d4`, `1a:00:00:00:c9:74`,
-   `1a:00:00:00:c9:60` in link order, but whether index 2 is the board at (0.51, 2.64)
-   has not been confirmed physically. `config.json` still holds `REPLACE:WITH:TX3:MAC`
-   and `REPLACE:WITH:TX4:MAC` until it is. Confirm by standing next to one board with
-   `room_locate.py --serial` running and watching which MAC's `wander` climbs. Getting
-   this backwards mirrors those two links across the Y axis and reads as a bad estimator.
-2. **Fewer than three live links.** Options: dashboard warning, or the locator refuses to
+Settled 2026-08-31: coordinate orientation, which MAC is which transmitter, and the exact
+Tx3 and Tx4 offset. See Room geometry above. The frame changed in the process, so any
+coordinate written down before that date is in the old mirrored frame and is wrong.
+
+1. **Fewer than three live links.** Options: dashboard warning, or the locator refuses to
    report occupancy. Related limitation: all four links dying is indistinguishable from
    an empty room, so a loose USB cable reads as nobody home.
-3. **Frame rate.** 100 Hz per transmitter on channel 11, untested with four running.
+2. **Frame rate.** 100 Hz per transmitter on channel 11, untested with four running.
    Adding a frames-per-second counter per link to the Rx JSON would show whether
    collisions cause loss. Lowering to 50 Hz costs a re-tune of esp-radar thresholds, so
    measure before changing, and read the rate section above first.
-4. **`confidence_radius` defect.** It divides by the configured transmitter count, not
+3. **`confidence_radius` defect.** It divides by the configured transmitter count, not
    the live count, so with a dead link the circle reads slightly too confident. Belongs
    in the writeup either way.
 

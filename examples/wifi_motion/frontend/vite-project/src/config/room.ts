@@ -51,9 +51,17 @@ export interface RoomConfig {
 }
 
 /*
- * MAC order follows g_tx_macs in csi_recv_slave/main/app_main.c. Which physical board is
- * TX3 and which is TX4 has not been confirmed by hand. If the two left-hand links look
- * mirrored across the Y axis during the demo, swap these two MACs first.
+ * Confirmed against the room on 2026-08-31. Each MAC was read off the board it belongs
+ * to, so the TX3 / TX4 question is settled and these no longer follow g_tx_macs order in
+ * csi_recv_slave/main/app_main.c. That order only labels firmware log lines; the Pi and
+ * this file both match on MAC, so the mismatch is harmless.
+ *
+ * Origin is the corner nearest TX1. X = 3.71 is therefore the Rx wall, with the receiver
+ * halfway along it. TX1 and TX2 sit flat against the x = 0 wall; TX3 and TX4 stand 126
+ * inches along X, pulled in from the far corners to leave space for the receiver.
+ *
+ * Every coordinate here must match config.json in python/room_locate/. The two files
+ * hold the same geometry and nothing checks that they agree.
  */
 export const ROOM: RoomConfig = {
   widthM: 3.71,
@@ -63,24 +71,26 @@ export const ROOM: RoomConfig = {
   gridRows: 3,
 
   nodes: [
-    { id: 'RX', mac: null, x: 0.0, y: 1.32, kind: 'rx' },
-    { id: 'TX1', mac: '1a:00:00:00:3d:a8', x: 3.71, y: 2.64, kind: 'tx' },
-    { id: 'TX2', mac: '1a:00:00:00:3d:d4', x: 3.71, y: 0.0, kind: 'tx' },
-    { id: 'TX3', mac: '1a:00:00:00:c9:74', x: 0.51, y: 2.64, kind: 'tx' },
-    { id: 'TX4', mac: '1a:00:00:00:c9:60', x: 0.51, y: 0.0, kind: 'tx' },
+    { id: 'RX', mac: null, x: 3.71, y: 1.32, kind: 'rx' },
+    { id: 'TX1', mac: '1a:00:00:00:3d:a8', x: 0.0, y: 0.0, kind: 'tx' },
+    { id: 'TX2', mac: '1a:00:00:00:3d:d4', x: 0.0, y: 2.64, kind: 'tx' },
+    { id: 'TX3', mac: '1a:00:00:00:c9:60', x: 3.2, y: 2.64, kind: 'tx' },
+    { id: 'TX4', mac: '1a:00:00:00:c9:74', x: 3.2, y: 0.0, kind: 'tx' },
   ],
 
-  // Numbered in columns starting from the Rx wall: 1,2,3 then 4,5,6 then 7,8,9.
+  // Numbered in columns starting from the Rx wall: 1,2,3 then 4,5,6 then 7,8,9. The Rx
+  // wall is x = 3.71, so 1,2,3 are the x = 2.79 column and 7,8,9 the x = 0.93 one.
+  // Within a column the numbers run downwards, 1 at the top.
   spots: [
-    { n: 1, x: 0.93, y: 1.98 },
-    { n: 2, x: 0.93, y: 1.32 },
-    { n: 3, x: 0.93, y: 0.66 },
+    { n: 1, x: 2.79, y: 1.98 },
+    { n: 2, x: 2.79, y: 1.32 },
+    { n: 3, x: 2.79, y: 0.66 },
     { n: 4, x: 1.86, y: 1.98 },
     { n: 5, x: 1.86, y: 1.32 },
     { n: 6, x: 1.86, y: 0.66 },
-    { n: 7, x: 2.79, y: 1.98 },
-    { n: 8, x: 2.79, y: 1.32 },
-    { n: 9, x: 2.79, y: 0.66 },
+    { n: 7, x: 0.93, y: 1.98 },
+    { n: 8, x: 0.93, y: 1.32 },
+    { n: 9, x: 0.93, y: 0.66 },
   ],
 }
 

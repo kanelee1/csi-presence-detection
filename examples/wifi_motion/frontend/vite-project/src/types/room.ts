@@ -34,7 +34,7 @@ export interface LinkStatus {
   rssi: number
 }
 
-/** Where the locator thinks the occupant is. Metres, origin at the Rx wall corner. */
+/** Where the locator thinks the occupant is. Metres, origin at the corner nearest TX1. */
 export interface Position {
   x: number
   y: number
