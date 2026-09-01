@@ -669,6 +669,61 @@ came to tripping, only whether it did. They are logged at boot and after each ca
 pass. Adding them to the JSON is tempting and cheap, but the line shape is a consumed
 interface with more than one parser on the other end.
 
+## Running the two peat nodes
+
+Verified working 2026-09-01. Both machines run `peat-room-node 0.9.0-rc.21`. Check with
+`--version` before debugging anything, because a version mismatch between the two would
+not announce itself.
+
+The binary is at `/usr/local/bin/peat-room-node` on the Pi and `~/.local/bin/` in WSL2.
+Global flags go **before** the subcommand, subcommand flags after. `--http` takes an
+optional value, so always give it an address: `--http watch` swallows `watch` as the
+value and leaves no subcommand.
+
+Pi, publisher:
+
+```bash
+peat-room-node --storage ~/.peat/pi-store --identity ~/.peat/pi.key --name pi-room-a --bind 0.0.0.0:39100 publish --source synthetic --room lab-room-1
+```
+
+Swap `--source synthetic` for the real pipe once the hardware is up. `--source stdin` is
+the **default**, so the Python side never needed any Rust work:
+
+```bash
+cd ~/csi-locate && python3 room_locate.py --serial /dev/ttyACM0 --emit | peat-room-node --storage ~/.peat/pi-store --identity ~/.peat/pi.key --name pi-room-a publish --tee ~/csi-locate/data/demo.jsonl
+```
+
+Laptop, watcher plus dashboard server. Each node prints its own id at startup; the
+watcher needs the Pi's:
+
+```bash
+peat-room-node --storage ~/.peat/watch-store --identity ~/.peat/laptop.key --name laptop --peer <PI_NODE_ID_HEX>@192.168.1.140:39100 --http 127.0.0.1:8080 watch
+```
+
+Traps, all of them hit on 2026-09-01:
+
+- **Use the Pi's LAN address, not a hostname.** From inside WSL2, `raspberrypi.local`
+  resolves to `192.168.1.1`, which is the router. `raspberrypi` resolves correctly to
+  `192.168.1.140`, but the raw address avoids the question entirely.
+- **Do not use `--mdns`.** WSL2 sits behind its own network adapter, so the laptop has to
+  dial out to the Pi. The reverse direction does not work without port forwarding.
+- **`--storage` omitted means a temp directory discarded on exit.** Always pass one.
+- **`--identity` defaults to `peat-room-node.key` in the working directory.** Launch from
+  a different folder and the node silently generates a new id, which breaks every
+  `--peer` pointing at the old one. Pass an absolute path.
+- **Stale rooms replicate, and deleting them locally does not work.** A `room-a` document
+  left in `laptop-store` from an earlier session synced to the Pi the moment the two
+  connected, after which `/api/room` refused to serve at all, because it serves one room
+  and the node then held two. The peer restores whatever you delete on one side, so both
+  stores have to be clean at the same time. This is the mesh working correctly, and it
+  belongs in the writeup: nodes reconcile state rather than sending messages to each
+  other, so a local delete is only a local absence.
+
+`peat-room-node --help` and `peat-room-node publish --help` are the reference. `--tee`,
+`--dwell-empty-ms`, `--min-move-m` and `--move-interval-ms` all change how the demo looks
+and are documented there. `--tee` in particular writes every frame it receives to a file,
+so a demo run doubles as a recording.
+
 ## Status
 
 Done:
@@ -676,29 +731,51 @@ Done:
 - ESP firmware. **All four transmitters are flashed and confirmed visible to the Rx.**
   The Rx firmware was modified to handle the two additional nodes. This retires the
   biggest hardware risk in the project.
-- Pi running `peat-room-node`, parsing and storing verdicts
-- Laptop joined to the peat mesh in WSL2, syncing state
 - `room_locate.py`, `record.py`, `tune.py`, `config.json` with all nine `spots` filled in
 - The `PRESENCE:` prefix bug in `room_locate.py` and `record.py`, fixed 2026-08-31. Both
   strip the prefix before testing for JSON, so real frames now parse.
 - Room geometry confirmed against the physical room 2026-08-31 and written into both
   `config.json` and the frontend's `config/room.ts`. No placeholder MACs remain.
+- Python tooling copied to `~/csi-locate/` on the Pi and checksum-verified 2026-09-01.
+- **The whole chain runs end to end on synthetic data, 2026-09-01.** Pi publisher, QUIC
+  replication, laptop watcher in WSL2, HTTP route, React dashboard, moving dot. Commands
+  are in Running the two peat nodes above.
+- HTTP route. It never needed writing. `peat-room-node --http` already serves
+  `/api/room`, and `--ui-dir` takes the built assets, which settles the single-port
+  question as well.
+- React dashboard, live against the real endpoint. `vite.config.ts` proxies `/api` to
+  `127.0.0.1:8080`, which keeps the request same-origin so no CORS header is needed.
+  `.env.development` now holds `VITE_MOCK=0`; setting it back to 1 returns the entire UI
+  to fixtures with no backend at all, which is the fallback if the mesh dies mid-demo.
+- `adaptResponse` in `api/client.ts` needs no work. The endpoint already returns the
+  frontend's `RoomDoc` shape, including `roomId`, `links` as an array, and a `mesh` block.
 
 Not done:
 
-- No real recorded data. Data collection did not happen 2026-08-26 as planned.
-- The Python tooling has been verified only in a sandbox against synthetic data and has
-  **never run on the Pi or against real hardware**.
-- HTTP route on the laptop peat node. Not started.
-- React dashboard. Not started.
+- No real recorded data. Collection slipped from 2026-08-26 and still has not happened.
+  This is the only part of the project that cannot be reconstructed later.
+- The Python tooling has **never run against real hardware**. Everything verified so far
+  is synthetic.
+- The dashboard has never rendered a real measurement.
+- The unplug demo, freezing the dot by cutting the network, has not been rehearsed.
 - Presentation and end-of-internship documentation.
 
 Known bugs:
 
+- **The synthetic generator emits transposed coordinates.** It reports the occupant at
+  `x: 2.639, y: 3.71`, which is the room's two extents swapped. The room is only 2.64 m
+  along Y, so the dot renders above the back wall. The map is not at fault: `toSvgY` in
+  `lib/coords.ts` flips against a floor computed from `heightM`, and 3.71 projects off
+  the top of the plot. Real data cannot do this, because `clamp_to_room` in
+  `room_locate.py` holds the estimate inside the walls. Do not add clamping to the
+  frontend, because it would hide a genuine upstream fault.
 - `peat-room-node` intermittently reports unparseable frames ("101 unparseable frame(s)
   so far"). Prime suspect is ESP-IDF log output interleaving with JSON on the same USB
   serial port. Unverified. Fix direction: make the parser print bad lines verbatim
   instead of only counting them.
+- The watcher logs `skipping undecodable room document: payload is not a RoomStatus JSON
+  object` at startup and occasionally after. Harmless so far, since the room still
+  renders. Unexplained.
 
 All error numbers so far, about 1.26 m mean, come from a synthetic capture with an
 invented disturbance model. They prove the tuner runs. They are **not** a prediction of
@@ -733,8 +810,6 @@ Never verified, worth filling in early:
 - Whether `rssi` on the Tx3 and Tx4 links reads stronger than about -35 dBm now that
   those nodes sit only about 55 inches from the Rx. Saturation would flatten the
   variation the algorithm depends on.
-- Which peat version is pinned, and the exact commands used to launch the nodes on the Pi
-  and in WSL2.
 
 ## Schedule
 
