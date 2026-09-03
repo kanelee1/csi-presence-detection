@@ -7,7 +7,7 @@ estimates a rough (x, y) for a single occupant, and emits a room-state JSON line
 
     python room_locate.py --replay data/walk.jsonl                  # no hardware needed
     python room_locate.py --serial /dev/ttyACM0                      # live, human-readable
-    python room_locate.py --serial /dev/ttyACM0 --emit | ./peat-room-node --stdin
+    python room_locate.py --serial /dev/ttyACM0 --emit | peat-room-node publish
     python room_locate.py --serial /dev/ttyACM0 --calibrate 300      # 5 min empty room
 
 Everything on stdout is machine output. Diagnostics always go to stderr, so
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import sys
 import time
@@ -310,28 +311,66 @@ class Locator:
 
 # The Rx tags every JSON line with this so it survives sharing a console with ordinary
 # ESP-IDF logs. Built by the snprintf block at the end of csi_recv_slave/main/app_main.c.
-# record.py carries its own copy; the two must agree.
+# record.py imports this rather than keeping a second copy, so the two cannot drift.
 PRESENCE_PREFIX = "PRESENCE:"
 
+# ESP-IDF colourises log output, so a line can arrive wrapped in escape sequences.
+# Stripped before anything else looks at the line.
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-def split_presence(line: str) -> tuple[str, str]:
-    """Split an Rx line into its prefix and its JSON body.
+_PRESENCE_RE = re.compile(re.escape(PRESENCE_PREFIX))
 
-    Returns ("", line) for a line with no prefix, so bare JSON and captures recorded
-    before the prefix existed still parse.
+# raw_decode stops at the end of the first JSON value and ignores whatever follows, so a
+# payload with garbage stapled to its tail still decodes while a truncated one still
+# fails. json.loads rejects both.
+_DECODER = json.JSONDecoder()
+
+# The firmware writes esp_timer_get_time() straight into "t", which is MICROseconds,
+# even though the field is named and documented as milliseconds. Converted on the way in
+# rather than in firmware so no reflash, and therefore no recalibration, is needed.
+# Without this JsonSink compares a millisecond interval against a microsecond clock, the
+# write_hz throttle never fires, and room documents go out at the full Rx rate.
+US_PER_MS = 1000
+
+# No newline in this much data means the console lost one. The buffer is handed up as a
+# line so it lands in the tally, then the next newline resynchronises.
+MAX_LINE_BYTES = 16 * 1024
+
+# How often the frame/noise/damage tally goes out, and the shortest gap between two
+# verbatim echoes of a damaged line. Damage is never suppressed, only paced.
+TALLY_SECONDS = 30.0
+DAMAGE_ECHO_SECONDS = 1.0
+
+
+def payload_starts(text: str) -> list[int]:
+    """Offsets in `text` where a JSON payload begins.
+
+    Normally one. Two when the Rx console lost the newline between two lines, which
+    happens on connect: bytes sitting in the USB Serial/JTAG FIFO from before anything
+    was draining the port arrive spliced onto the first live line. Splitting on the
+    marker recovers whichever half survived instead of losing both.
     """
-    if line.startswith(PRESENCE_PREFIX):
-        return PRESENCE_PREFIX, line[len(PRESENCE_PREFIX) :].lstrip()
-    return "", line
+    starts = [m.end() for m in _PRESENCE_RE.finditer(text)]
+    if not starts and text.startswith("{"):
+        starts = [0]  # a capture recorded before the prefix existed
+    return starts
 
 
-def parse_line(line: str, config: Config) -> Frame | None:
-    """Returns None on anything unusable. Never raises."""
-    _, body = split_presence(line.strip())
-    if not body or not body.startswith("{"):
+def decode_payload(text: str, start: int) -> dict | None:
+    """The JSON object beginning at or after `start`. None if it will not decode."""
+    brace = text.find("{", start)
+    if brace < 0:
         return None
     try:
-        raw = json.loads(body)
+        raw, _ = _DECODER.raw_decode(text, brace)
+    except ValueError:
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def build_frame(raw: dict, config: Config) -> Frame | None:
+    """A Frame from one decoded payload. None if the payload is not shaped like one."""
+    try:
         links = tuple(
             Link(
                 mac=item["mac"],
@@ -345,41 +384,125 @@ def parse_line(line: str, config: Config) -> Frame | None:
             for item in raw["links"]
             if item.get("mac") in config.tx
         )
-        return Frame(t_ms=int(raw["t"]), links=links, spot=raw.get("spot"))
+        return Frame(t_ms=int(raw["t"]) // US_PER_MS, links=links, spot=raw.get("spot"))
     except (ValueError, KeyError, TypeError):
         return None
 
 
+def parse_line(line: str, config: Config) -> tuple[str, tuple[Frame, ...]]:
+    """Classify one serial line and pull every frame out of it. Never raises.
+
+    Returns "frame", "noise" or "damaged", together with the frames recovered.
+
+    Only PRESENCE: lines are data. Everything else on this console is noise by
+    definition: ESP-IDF logs at any level, the ROM boot banner, panic backtraces.
+    Classifying by what data looks like, rather than by what noise looks like, means no
+    log format has to be enumerated. The old rule counted every non-JSON line as a
+    failure, which buried one real fault under a thousand ordinary warnings.
+
+    A line whose payloads do not all decode is "damaged" even when one of them did, so
+    a partial recovery still gets reported.
+    """
+    text = ANSI_RE.sub("", line).strip()
+    starts = payload_starts(text) if text else []
+    if not starts:
+        return "noise", ()
+
+    frames = []
+    for start in starts:
+        raw = decode_payload(text, start)
+        frame = build_frame(raw, config) if raw is not None else None
+        if frame is not None:
+            frames.append(frame)
+
+    kind = "frame" if len(frames) == len(starts) else "damaged"
+    return kind, tuple(frames)
+
+
 def _iter_parsed(lines: Iterator[str], config: Config, source: str) -> Iterator[Frame]:
-    """Counts bad lines instead of crashing, and shows you the first few verbatim."""
-    bad = 0
-    shown = 0
-    for line in lines:
-        frame = parse_line(line, config)
-        if frame is None:
-            bad += 1
-            if shown < 3:
-                log(f"unparseable [{source}]: {line.strip()[:120]!r}")
-                shown += 1
-            if bad % 100 == 0:
-                log(f"unparseable so far: {bad}")
+    """Tally frames, noise and damage separately, so damage stays visible.
+
+    A damaged line is echoed verbatim, paced so a burst cannot drown the console. The
+    tally goes out every TALLY_SECONDS and once more when the source ends.
+    """
+    tally = {"frame": 0, "noise": 0, "damaged": 0}
+    next_tally = time.monotonic() + TALLY_SECONDS
+    next_echo = 0.0
+
+    def summarise() -> None:
+        log(
+            f"[{source}] {tally['frame']} frames, {tally['noise']} noise, "
+            f"{tally['damaged']} damaged"
+        )
+
+    try:
+        for line in lines:
+            kind, frames = parse_line(line, config)
+            tally[kind] += 1
+            now = time.monotonic()
+
+            if kind == "damaged" and now >= next_echo:
+                next_echo = now + DAMAGE_ECHO_SECONDS
+                log(f"damaged [{source}]: {line.strip()[:200]!r}")
+
+            yield from frames
+
+            if now >= next_tally:
+                next_tally = now + TALLY_SECONDS
+                summarise()
+    finally:
+        summarise()
+
+
+def iter_lines_or_idle(ser, chunk: int = 4096) -> Iterator[str | None]:
+    """Newline-delimited text from an open serial port, read in blocks.
+
+    Yields None on a read timeout, so a caller with other work to do (record.py
+    draining its console commands) gets control back while the port is silent.
+
+    pyserial's readline() is io.IOBase.readline(), which issues one read(1) syscall per
+    byte. Reading whatever is waiting instead drains the port in a handful of calls and
+    keeps the OS buffer from filling while this process is busy estimating.
+    """
+    buf = bytearray()
+    while True:
+        waiting = getattr(ser, "in_waiting", 0) or 0
+        data = ser.read(max(1, min(waiting, chunk)))
+        if not data:
+            yield None  # ser.read() already did the waiting; nothing arrived
             continue
-        yield frame
+        buf.extend(data)
+
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            yield line.decode("utf-8", errors="replace")
+
+        if len(buf) > MAX_LINE_BYTES:
+            yield bytes(buf).decode("utf-8", errors="replace")
+            del buf[:]
+
+
+def iter_lines(ser, chunk: int = 4096) -> Iterator[str]:
+    """iter_lines_or_idle with the idle ticks swallowed. Complete lines only."""
+    for line in iter_lines_or_idle(ser, chunk):
+        if line is not None:
+            yield line
 
 
 def iter_serial(port: str, baud: int, config: Config) -> Iterator[Frame]:
     import serial  # imported here so --replay works without pyserial installed
 
     with serial.Serial(port, baud, timeout=1) as ser:
+        # Whatever is already buffered predates this process. On the ESP32-S3's USB
+        # Serial/JTAG console that is usually the tail of a line written while nothing
+        # was draining the port, which would otherwise arrive spliced onto a live one.
+        ser.reset_input_buffer()
         log(f"reading {port} at {baud}")
-
-        def lines() -> Iterator[str]:
-            while True:
-                chunk = ser.readline()
-                if chunk:
-                    yield chunk.decode("utf-8", errors="replace")
-
-        yield from _iter_parsed(lines(), config, port)
+        yield from _iter_parsed(iter_lines(ser), config, port)
 
 
 def iter_recording(path: str, config: Config) -> Iterator[Frame]:

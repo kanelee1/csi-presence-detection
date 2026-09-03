@@ -285,16 +285,32 @@ PRESENCE:{"t":351498442,"calibrating":0,"calib_phase":"none","calib_remaining":0
 The prefix exists so the JSON survives sharing a console with ordinary ESP-IDF logs. It
 is built by the `snprintf` block near the end of `csi_recv_slave/main/app_main.c`.
 
-**Known defect, not yet fixed.** `room_locate.py:parse_line` and `record.py` both test
-`line.startswith("{")` and therefore reject every real frame. On live hardware
-`room_locate.py` prints nothing and looks hung, and `record.py --labeled` writes lines
-through unstamped, producing a capture with no labels. Fix is to strip the prefix before
-the JSON test in both files.
+**`t` is MICROseconds, despite the name.** `report_once` writes
+`esp_timer_get_time()` straight into the field, and that returns microseconds. Confirmed
+2026-09-02 against two live values (1371731435 reads as 22 minutes of uptime, which
+fits; as milliseconds it would be 16 days). `room_locate.py:build_frame` divides by
+`US_PER_MS` on the way in, so `Frame.t_ms` and everything downstream of it really are
+milliseconds. **Captures on disk hold the raw microsecond value**, which is correct,
+because replay goes through the same parser.
 
-`t` is milliseconds since the ESP32 booted, not a wall clock. It restarts near zero on
-boot, so `t` going backwards is a reliable reboot detector for the host. `wander` is the
-motion number the algorithm uses. `present` and `moving` are the firmware's own verdicts
-and are currently ignored.
+Left unfixed in firmware on purpose: a reflash forces a recalibration, and the wire
+shape has more than one parser on the other end. If it is ever fixed there, the divide
+in `build_frame` has to go at the same moment.
+
+The bug it caused: `JsonSink` throttles on `est.t_ms`, so a `write_hz` of 2.0 was
+comparing a 500 ms interval against a microsecond clock. The throttle never fired and
+room documents went out at the full 10 Hz Rx rate. Fixed by the divide.
+
+It restarts near zero on boot, so `t` going backwards is a reliable reboot detector for
+the host. `wander` is the motion number the algorithm uses. `present` and `moving` are
+the firmware's own verdicts and are currently ignored.
+
+**Two payloads can share one line.** On connect, bytes left in the XIAO's USB
+Serial/JTAG FIFO from before anything was draining the port arrive spliced onto the
+first live line, newline and all missing. Observed 2026-09-02 with two payloads whose
+`t` values were 192 seconds apart, which rules out a live buffer overrun. The host
+splits on the `PRESENCE:` marker rather than assuming one frame per line, so whichever
+half survived is still used.
 
 ### Room document (output of room_locate.py, input to peat-room-node)
 
@@ -357,8 +373,13 @@ firmware at `examples/wifi_motion/firmware/` in three ESP-IDF projects: `csi_sen
 - `room_locate.py` — the locator. Pure transform functions, one `Locator` class holding
   the smoothed position, `Config` and `Estimate` dataclasses, serial and replay
   iterators, two sinks. One file on purpose.
-- `record.py` — labeled recorder. Stamps a ground-truth spot number onto each line.
+- `record.py` — labeled recorder. Stamps a ground-truth spot number onto each frame.
   Labeled mode starts paused; type a spot number to begin, `p` to pause, `q` to stop.
+  Writes one line per payload, so a spliced line lands in the capture as two frames.
+  Lines that are not payloads (ESP-IDF logs, the ROM boot banner) go through verbatim,
+  so a capture keeps the console context; a payload that nothing could be recovered from
+  is also kept verbatim. Parsing and serial framing are imported from `room_locate.py`
+  rather than duplicated, since the earlier duplicate copies drifted and both broke.
 - `tune.py` — two-stage tuner. Stage one picks `gate` from an empty-room capture, stage
   two sweeps `sharpness` and `stretch` against labeled data and reports mean error in
   metres per combination plus a per-spot breakdown.
@@ -372,8 +393,20 @@ Design choices made for debuggability, worth preserving:
   raw firmware readings) so a wrong dot is diagnosed by printing one object.
 - `Estimate.explain()` prints one aligned line per update with the dominant link starred.
 - Diagnostics always go to stderr, so `--emit` can be piped safely.
-- Bad serial lines are counted and the first three shown verbatim, never raised.
 - Live and replay produce identical `Frame` objects, so there is one code path.
+- `parse_line` classifies every line as `frame`, `noise` or `damaged`, and `_iter_parsed`
+  tallies the three separately. **Only `PRESENCE:` lines are data**, so noise needs no
+  log format enumerated: ESP-IDF logs at any level, ANSI colour escapes, the ROM boot
+  banner and panic backtraces all fall out as noise on their own. This replaced a rule
+  that counted every non-JSON line as a failure, which buried one real fault under a
+  thousand ordinary warnings. Do not go back to pattern-matching the log format.
+- Damaged lines are echoed verbatim and never suppressed, only paced to one per second.
+  A line whose payloads do not all decode counts as damaged even when one of them did,
+  so a partial recovery still shows up.
+- `iter_lines_or_idle` reads `in_waiting` bytes per call rather than using pyserial's
+  `readline()`, which is `io.IOBase.readline()` and issues one `read(1)` syscall per
+  byte. It yields `None` on a read timeout so `record.py` can drain its console commands
+  while the port is silent.
 
 ## Pi setup
 
@@ -444,7 +477,7 @@ python3 room_locate.py --serial /dev/ttyACM0
 ```
 
 ```bash
-python3 room_locate.py --serial /dev/ttyACM0 --emit | /path/to/peat-room-node/target/release/peat-room-node --stdin
+python3 room_locate.py --serial /dev/ttyACM0 --emit | peat-room-node publish
 ```
 
 `--calibrate` is redundant when `tune.py --gate` is used, since that measures baselines
@@ -527,39 +560,42 @@ work. Do that first.
 binary's location, so launching from the wrong folder breaks file serving while
 `/api/room` keeps working. Use `cargo build --release` for the demo.
 
-## Rust work needed on peat-room-node
+## peat-room-node, as actually deployed
 
-Two additions. Code sketches written 2026-08-26 are illustrative and were never checked
-against the real source. `MeshHandle`, `write_room`, and `subscribe_room` are stand-ins
-for whatever the node actually exposes.
+**No Rust work is needed.** The earlier sketches in this file (written 2026-08-26,
+`MeshHandle` / `write_room` / `subscribe_room`) were never checked against real source
+and are deleted. The binary already does everything the plan called for.
 
-**Pi side, stdin ingest.** Read JSON Lines from stdin with
-`BufReader::new(tokio::io::stdin()).lines()`, deserialize each line into a `RoomState`
-struct, call the existing mesh write.
+**The source tree on this machine is older than the binaries in use.** Both report
+version `0.9.0-rc.21`, so `--version` cannot tell them apart. Read the binaries, not
+`Desktop/peat/examples/peat-room-node/src/`. Confirmed 2026-09-02 by pulling strings out
+of `Desktop/peat binaries/peat-room-node-aarch64-linux`:
 
-- Newline is the record separator; one line is exactly one document. Same convention the
-  existing serial reader uses, so parsing logic barely changes.
-- Backpressure is free. If Rust falls behind, the pipe buffer fills and Python blocks on
-  its next print. At 2 Hz and about 700 bytes per document, nowhere near the 64 KB buffer.
-- Lifecycle is coupled on purpose. Python exiting gives Rust end-of-file; Rust dying
-  kills Python on its next write. Failure is loud, which is what a demo wants.
-- Bad lines must never crash the loop. Count them and print the first three verbatim.
-  This is also the fix for the unparseable-frames bug below: the current code counts
-  without showing, so the cause is unknown.
-- Only one process can hold a serial port. Python owns `/dev/ttyACM0` now, so the Rust
-  node's serial path must be off, not merely unused.
+| | source tree | deployed binaries |
+|---|---|---|
+| `--source` values | `serial:`, `replay:`, `synthetic` | `stdin`, `replay:`, `synthetic` |
+| frame shape | the `PRESENCE:` shape | the room document shape |
+| HTTP | none | `/api/room`, `--http`, `--ui-dir` |
+| bad-line counter | `N unparseable frame(s) so far` | `N unparseable line(s) so far` |
 
-**Laptop side, Axum server.** `AppState { room: Arc<RwLock<Option<RoomState>>> }`, a
-`GET /api/room` handler returning the document as JSON or 503 before the first sync, and
-`ServeDir::new("dist").not_found_service(ServeFile::new("dist/index.html"))` as the
-fallback service for the single-port setup. A separate Tokio task subscribes to mesh
-updates and replaces the value in the lock.
+Consequences that matter:
 
-Rust struct fields must mirror the room document exactly, including that `wander` is
-signed and can be slightly negative while `excess` clamps at zero.
+- **The deployed node cannot open a serial port at all.** `tokio_serial` is not linked
+  in. `room_locate.py` owns `/dev/ttyACM0`, and there is no way for the two to fight over
+  it.
+- Its stdin source is documented in its own help as "JSON lines from the estimator", and
+  its struct fields are `room_id`, `occupied`, `x`, `y`, `radius`, `excess`, `weight`.
+  That is the room document, so the shape in Data shapes above is the contract.
+- It knows nothing about the `PRESENCE:` prefix, which is correct. Nothing on the Rust
+  side should ever learn about it.
+- `--source stdin` is the default, so the pipe needs no `--source` flag and there is no
+  `--stdin` flag to pass.
+- A frame carrying `room_id` is keyed by it, and `--room` is only a fallback. The node
+  logs `frames are for lab-room-1, not room-a` and drops the placeholder, which is
+  normal, not an error.
 
-Cargo deps: `axum = "0.7"`, `tower-http = { version = "0.5", features = ["fs"] }`,
-`serde` with `derive`, `serde_json`, `tokio` with `full`, `anyhow`.
+To find out what the deployed node accepts, run `peat-room-node publish --help` on the
+Pi. Do not quote the source tree.
 
 ## The Rx firmware detector (csi_recv_slave)
 
@@ -749,13 +785,22 @@ Done:
   to fixtures with no backend at all, which is the fallback if the mesh dies mid-demo.
 - `adaptResponse` in `api/client.ts` needs no work. The endpoint already returns the
   frontend's `RoomDoc` shape, including `roomId`, `links` as an array, and a `mesh` block.
+- **Serial reading and line classification, rewritten 2026-09-02** after the first live
+  one-link run on the Pi. Four changes, all in `room_locate.py` with `record.py` now
+  importing them: three-way `frame`/`noise`/`damaged` classification, the microsecond
+  `t` divide, `PRESENCE:` marker splitting with `raw_decode`, and chunked reads with
+  `reset_input_buffer()` on open. Details in Files and Data shapes above.
+- **The first live run reached the mesh, 2026-09-02.** One transmitter, `links=1/4`, and
+  `peat-room-node` published `lab-room-1 -> occupied (estimator) at (0.00, 0.00)`. That
+  position is correct for a single link: one weight of 1.0 puts the centroid exactly on
+  Tx1. So the Pi half of the chain now works on real CSI, not synthetic.
 
 Not done:
 
 - No real recorded data. Collection slipped from 2026-08-26 and still has not happened.
   This is the only part of the project that cannot be reconstructed later.
-- The Python tooling has **never run against real hardware**. Everything verified so far
-  is synthetic.
+- **All four transmitters have never run at once through the Python tooling.** Only the
+  one-link test of 2026-09-02.
 - The dashboard has never rendered a real measurement.
 - The unplug demo, freezing the dot by cutting the network, has not been rehearsed.
 - Presentation and end-of-internship documentation.
@@ -769,10 +814,13 @@ Known bugs:
   the top of the plot. Real data cannot do this, because `clamp_to_room` in
   `room_locate.py` holds the estimate inside the walls. Do not add clamping to the
   frontend, because it would hide a genuine upstream fault.
-- `peat-room-node` intermittently reports unparseable frames ("101 unparseable frame(s)
-  so far"). Prime suspect is ESP-IDF log output interleaving with JSON on the same USB
-  serial port. Unverified. Fix direction: make the parser print bad lines verbatim
-  instead of only counting them.
+- ~~`peat-room-node` intermittently reports unparseable frames.~~ **Misattributed, and
+  fixed 2026-09-02.** The counter was `room_locate.py`'s (`unparseable so far: 1200`),
+  not the Rust node's, which never complained once and published normally. The count was
+  almost entirely ordinary `W`-level chatter from `esp_radar` and `csi_detection_task`,
+  which the old rule counted as failures. Note the level: a regex on `^I \(` would have
+  matched none of it, which is why classification now runs the other way round. See the
+  debuggability list under Files.
 - The watcher logs `skipping undecodable room document: payload is not a RoomStatus JSON
   object` at startup and occasionally after. Harmless so far, since the room still
   renders. Unexplained.
@@ -805,8 +853,11 @@ coordinate written down before that date is in the old mirrored frame and is wro
 
 Never verified, worth filling in early:
 
-- The `peat-room-node` source has never been read. Where does it live, and can Claude
-  Code access it?
+- Whether the ESP-IDF warning chatter drops once all four transmitters are running.
+  `csi_detection_task: Motion detection calculation failed` and `esp_radar: Consecutive
+  outliers` fire constantly with one transmitter up, and starved peers plus the
+  broadcast catch-all are the likely reason. Measure before reaching for
+  `esp_log_level_set`, which would also hide `First frame detected (peer=...)`.
 - Whether `rssi` on the Tx3 and Tx4 links reads stronger than about -35 dBm now that
   those nodes sit only about 55 inches from the Rx. Saturation would flatten the
   variation the algorithm depends on.

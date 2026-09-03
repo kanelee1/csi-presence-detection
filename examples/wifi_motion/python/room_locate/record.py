@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """
-Labeled recorder. Stamps a ground-truth spot number onto every line from the Rx.
+Labeled recorder. Stamps a ground-truth spot number onto every frame from the Rx.
 
     python record.py --serial /dev/ttyACM0 --out data/empty.jsonl
     python record.py --serial /dev/ttyACM0 --out data/spots.jsonl --labeled
 
-Unlabeled mode just captures raw lines, which is what you want for the empty room.
-Labeled mode prompts for a spot number and stamps every line until you change it.
+Unlabeled mode just captures, which is what you want for the empty room. Labeled mode
+prompts for a spot number and stamps every frame until you change it.
 
 Controls in labeled mode: type a spot number and press enter to start recording that
-spot. Type `p` to pause (lines are dropped, not stamped). Type `q` to stop.
+spot. Type `p` to pause (frames are dropped, not stamped). Type `q` to stop.
 
-Lines the Rx emits that are not JSON are written through unchanged, so a capture is a
-faithful record of the serial stream. room_locate.py skips them on replay.
+One output line per PRESENCE payload, so a line that arrived carrying two of them, which
+happens on connect, is written out as two. Lines that are not payloads at all, meaning
+ESP-IDF logs and the ROM boot banner, go through verbatim so a capture keeps the console
+context next to the data. room_locate.py classifies those as noise on replay.
+
+Parsing and serial framing are imported from room_locate.py rather than duplicated. The
+two files are always copied to the Pi together.
 """
 
 from __future__ import annotations
@@ -24,25 +29,14 @@ import sys
 import threading
 import time
 
-
-# The Rx tags every JSON line with this so it survives sharing a console with ordinary
-# ESP-IDF logs. room_locate.py carries its own copy; the two must agree.
-PRESENCE_PREFIX = "PRESENCE:"
-
-
-def log(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
-
-
-def split_presence(line: str) -> tuple[str, str]:
-    """Split an Rx line into its prefix and its JSON body.
-
-    Returns ("", line) for a line with no prefix, so this keeps working if the firmware
-    ever stops tagging its output.
-    """
-    if line.startswith(PRESENCE_PREFIX):
-        return PRESENCE_PREFIX, line[len(PRESENCE_PREFIX) :].lstrip()
-    return "", line
+from room_locate import (
+    ANSI_RE,
+    PRESENCE_PREFIX,
+    decode_payload,
+    iter_lines_or_idle,
+    log,
+    payload_starts,
+)
 
 
 def read_console(commands: "queue.Queue[str]") -> None:
@@ -66,6 +60,9 @@ def main() -> None:
     paused = args.labeled  # labeled runs start paused until you name a spot
     counts: dict[str, int] = {}
     written = 0
+    noise = 0
+    damaged = 0
+    next_log = 100
     started = time.monotonic()
 
     commands: "queue.Queue[str]" = queue.Queue()
@@ -76,14 +73,21 @@ def main() -> None:
         log("unlabeled mode: recording everything, ctrl-c to stop")
 
     with serial.Serial(args.serial, args.baud, timeout=1) as ser, open(args.out, "w") as out:
+        # Whatever is already buffered predates this process, and on the XIAO's USB
+        # Serial/JTAG console it is usually the tail of a line written while nothing was
+        # draining the port. See iter_serial in room_locate.py.
+        ser.reset_input_buffer()
         log(f"reading {args.serial} -> {args.out}")
-        while True:
-            # 1. drain any console commands without blocking the serial read
+
+        for line in iter_lines_or_idle(ser):
+            # 1. drain any console commands. iter_lines_or_idle yields None on a read
+            #    timeout, so this still runs while the port is silent.
             while not commands.empty():
                 cmd = commands.get().lower()
                 if cmd == "q":
-                    log(f"stopping. {written} lines written to {args.out}")
+                    log(f"stopping. {written} frames written to {args.out}")
                     log(f"per spot: {dict(sorted(counts.items()))}")
+                    log(f"noise: {noise}  damaged: {damaged}")
                     return
                 if cmd == "p":
                     paused, spot = True, None
@@ -94,35 +98,50 @@ def main() -> None:
                 elif cmd:
                     log(f"unrecognized: {cmd!r} (use a number, `p`, or `q`)")
 
-            # 2. one line of serial
-            chunk = ser.readline()
-            if not chunk:
+            # 2. one line of serial, or None while the port is quiet
+            if line is None:
                 continue
-            line = chunk.decode("utf-8", errors="replace").strip()
-            if not line or paused:
+            text = ANSI_RE.sub("", line).strip()
+            if not text or paused:
                 continue
 
-            if spot is not None:
-                # The prefix is put back exactly as found, so a capture stays a faithful
-                # record of the serial stream and replays through the same parser.
-                prefix, text = split_presence(line)
-                if text.startswith("{"):
-                    try:
-                        body = json.loads(text)
-                        body["spot"] = spot
-                        line = prefix + json.dumps(body, separators=(",", ":"))
-                    except ValueError:
-                        pass  # unparseable lines are recorded verbatim, on purpose
+            starts = payload_starts(text)
+            if not starts:
+                out.write(text + "\n")
+                out.flush()
+                noise += 1
+                continue
 
-            out.write(line + "\n")
+            # Re-serialized rather than passed through, because one line can carry more
+            # than one payload and a capture is only replayable at one frame per line.
+            kept = 0
+            for start in starts:
+                raw = decode_payload(text, start)
+                if raw is None:
+                    continue
+                if spot is not None:
+                    raw["spot"] = spot
+                out.write(PRESENCE_PREFIX + json.dumps(raw, separators=(",", ":")) + "\n")
+                kept += 1
+
+            if kept < len(starts):
+                damaged += 1
+                if kept == 0:
+                    # Nothing survived, so keep the line verbatim to be inspected later.
+                    out.write(text + "\n")
             out.flush()
-            written += 1
-            key = "unlabeled" if spot is None else str(spot)
-            counts[key] = counts.get(key, 0) + 1
 
-            if written % 100 == 0:
+            written += kept
+            key = "unlabeled" if spot is None else str(spot)
+            counts[key] = counts.get(key, 0) + kept
+
+            if written >= next_log:
+                next_log = written + 100
                 elapsed = time.monotonic() - started
-                log(f"{written} lines, {written / elapsed:.1f}/s, spot={spot}")
+                log(
+                    f"{written} frames, {written / elapsed:.1f}/s, spot={spot}, "
+                    f"noise={noise}, damaged={damaged}"
+                )
 
 
 if __name__ == "__main__":
