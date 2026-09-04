@@ -18,7 +18,7 @@ The project brief is to understand *what it would take* to map people's location
 
 - **Firmware background** is in **The Rx firmware detector** below. The former `wifi_motion/docs/FIRMWARE_NOTES.md` was deleted 2026-08-26 and folded into this file; the full original is at `git show 9faf44f:examples/wifi_motion/docs/FIRMWARE_NOTES.md`. The `app_main.c` files keep only brief per-function comments, so put new prose here, not in the source.
 
-`wifi_motion/firmware/csi_recv_rx` stays in the tree **unmodified**, as a raw-CSI diagnostic build — reflash the receiver with it and use `examples/get-started/tools/csi_viewer.html` when the on-device verdicts need checking against real waveforms. Do not debug the verdict from the verdict.
+`wifi_motion/firmware/csi_recv_raw` stays in the tree **unmodified**, as a raw-CSI diagnostic build — reflash the receiver with it and use `examples/get-started/tools/csi_viewer.html` when the on-device verdicts need checking against real waveforms. Do not debug the verdict from the verdict.
 
 Constraints specific to this project:
 
@@ -164,6 +164,13 @@ coordination protocol, is useful as the layer that distributes the result.
 Deliverables: documentation, a demo where a person moving shows as a moving dot, and a
 written conclusion on whether the approach is viable.
 
+**The system is meant to be set up by other people in other rooms.** Room size, node
+coordinates and the ground-truth grid are all configuration, never code. Someone
+replicating this measures their own space, edits two config files, recalibrates, and runs
+the same firmware and the same tooling. Nothing in the estimator, the firmware or the
+dashboard assumes this room's dimensions or this room's four corners. Room geometry below
+is the procedure; the numbers there are one worked example.
+
 ### Hardware
 
 - 4x Seeed Studio XIAO ESP32-S3, each with a 2.4 GHz 6 dBi rod antenna
@@ -193,84 +200,147 @@ the network mid-demo freezes the dot, which is the proof the mesh does work.
 
 ### Room geometry
 
-Room is 146 inches (3.71 m) along X by 104 inches (2.64 m) along Y. Origin is the corner
-nearest Tx1, on the wall **opposite** the Rx, so X = 3.71 is the Rx wall with the receiver
-halfway along it. X runs the long dimension, Y the short one. Landscape was chosen because
-the dashboard renders on a laptop screen and a 146x104 canvas fills it naturally.
+**Nothing about the room is hardcoded.** Geometry is data, not code. It lives in two
+config files, and every consumer reads whatever they say, so the same firmware, the same
+`room_locate.py` and the same dashboard run in any rectangular room once someone fills in
+their own numbers. That is a design goal, not an accident. The deliverable is a system
+another person can reproduce, not one that works in a single lab.
 
-Confirmed physically 2026-08-31: every MAC below was read off the board it is taped to.
-That closes the old "which board is Tx3" question.
+- `python/room_locate/config.json` feeds the locator, the recorder and the tuner
+- `frontend/vite-project/src/config/room.ts` feeds the dashboard drawing
 
-| Node | MAC | X (in) | Y (in) | X (m) | Y (m) |
-|---|---|---|---|---|---|
-| Rx + Pi | none | 146 | 52 | 3.71 | 1.32 |
-| Tx1 | `1a:00:00:00:3d:a8` | 0 | 0 | 0.00 | 0.00 |
-| Tx2 | `1a:00:00:00:3d:d4` | 0 | 104 | 0.00 | 2.64 |
-| Tx3 | `1a:00:00:00:c9:60` | 126 | 104 | 3.20 | 2.64 |
-| Tx4 | `1a:00:00:00:c9:74` | 126 | 0 | 3.20 | 0.00 |
-| Room extent | | 146 | 104 | 3.71 | 2.64 |
+**Both hold the same node positions and the same spots, and nothing checks that they
+agree.** Change one, change the other. That duplication is the biggest hazard for anyone
+replicating this.
 
-This order does not match `g_tx_macs` in `csi_recv_slave/main/app_main.c`, which lists
-`c9:74` before `c9:60`. That array only decides the link index in firmware log lines. The
-receiver, `room_locate.py` and the frontend all match on MAC, so the mismatch changes
-nothing. Do not "fix" it by editing one side alone.
+#### Coordinate frame
 
-Tx1 and Tx2 sit flat against the far wall. Tx3 and Tx4 stand 126 inches along X, pulled
-20 inches in from the Rx wall so the receiver has room in the middle of it.
+Origin is one floor corner, X and Y in metres, both non-negative. Height is ignored
+because the estimate is 2D. Which corner is origin does not matter as long as every
+number in both files uses the same one. `room` is `[x_extent, y_extent]`, so the origin
+corner is always `[0, 0]` and the far corner is `room` itself.
 
-Nine taped ground-truth spots, numbered in columns: 1, 2, 3 nearest the Rx wall, then
-4, 5, 6, then 7, 8, 9. Within a column the numbers run downwards, 1 at the top.
+**Metres only in config, inches only in prose.** The two files are metres. Inches appear
+only in physical setup notes, because the tape measures here are imperial. The two
+conventions must never coexist inside one file.
+
+#### Setting up a different room
+
+1. Measure the floor. The extents go in `room` in `config.json` and `widthM`/`heightM` in
+   `room.ts`.
+2. Decide where the transmitters go. Read the placement constraint below first, because
+   it decides which parts of the floor the system can report at all.
+3. Flash the transmitters, then read the MAC each board logs at boot. One binary gives
+   every board a distinct `1a:00:00:00:XX:YY` derived from its factory MAC, so the MACs
+   come from the hardware and are never chosen. Copy them into three places: `g_tx_macs[]`
+   in `csi_recv_rx/main/app_main.c`, `tx` in `config.json`, and `nodes` in `room.ts`.
+4. Measure the receiver into `rx`. This one is load-bearing: `stretch_from_rx` pushes
+   every estimate away from `rx`, so a wrong value bends every reading in the room.
+5. Optionally tape a ground-truth grid and list it in `spots`. Only `tune.py` and the
+   dashboard's spot markers read it. Skip it and the demo still works, but there is
+   nothing to tune against and no error number to report.
+6. Record an empty room, record the grid, run `tune.py`. Baselines, `gate`, `sharpness`
+   and `stretch` are all per-room, and none of the values checked in here transfer.
+   Commands are under Commands below.
+
+Transmitter count is not fixed at four. `config.tx` is a dict, the frontend `nodes` is an
+array, and firmware `LINK_COUNT` is `sizeof(g_tx_macs) / sizeof(g_tx_macs[0])`, so adding
+or removing one is a row in that array plus the matching config entries. Below three the
+weighted centroid degenerates: with a single live link every weight is 1.0 and the dot
+sits exactly on that transmitter.
+
+Node height is not in the config because the estimator never uses it. Mount every node at
+the same height, antennas vertical. This deployment uses about 1.2 m.
+
+The radio settings are the part that really is fixed in firmware: channel 11 and HT40 in
+both `csi_send_tx` and `csi_recv_rx`. Change one without the other and the receiver
+goes silent. Channel is about local interference rather than room shape, so it is worth
+revisiting in a noisy building.
+
+#### The placement constraint
+
+**A weighted average can only land inside the polygon formed by the transmitter
+positions.** Nothing outside it is reachable no matter how the estimator is tuned, so the
+layout decides coverage and the tuning cannot rescue it.
+
+- Transmitters pushed toward the corners cover the most floor. Transmitters clustered
+  along one wall leave the opposite side unreachable.
+- `stretch` pushes estimates away from `rx`, so spots near the receiver get worse as it
+  rises. When those spots are already the worst, the tuner has no good move and settles
+  on `stretch = 1.0`. Read that as the sweep telling you the layout is wrong, not the knob.
+
+That is why the earlier layout moved. Two transmitters sat flat against the receiver wall,
+putting the nearest column of spots outside the polygon. A synthetic tuning run showed the
+signature: error worst on the row nearest the receiver, best on the far row, `stretch`
+pinned at 1.0.
+
+#### Watch on power-up
+
+If any link's `rssi` reads stronger than roughly -35 dBm the receiver may be saturating,
+which flattens the variation the algorithm depends on. Transmitters close to the receiver
+are the ones to check. Fix by dropping transmit power in firmware for every transmitter,
+so the links stay comparable to each other.
+
+#### This deployment
+
+What the two config files currently hold: room 3.658 x 2.438 m (144 x 96 in),
+transmitters at the four floor corners, and a 3x3 grid at the quarter, half and
+three-quarter points of each axis. Treat this as one worked example of the config above,
+not as the shape the code requires.
+
+| Node | MAC | X (m) | Y (m) |
+|---|---|---|---|
+| Tx1 | `1a:00:00:00:3d:a8` | 0.000 | 0.000 |
+| Tx2 | `1a:00:00:00:3d:d4` | 0.000 | 2.438 |
+| Tx3 | `1a:00:00:00:c9:60` | 3.658 | 2.438 |
+| Tx4 | `1a:00:00:00:c9:74` | 3.658 | 0.000 |
+| Rx + Pi | none | 1.829 | 1.219 |
+| Room extent | | 3.658 | 2.438 |
+
+Spots are numbered in columns, 1, 2, 3 nearest the far X wall, then 4, 5, 6, then 7, 8, 9.
+Within a column the numbers run downwards, 1 at the top.
 
 ```
   Y
- 104  +[Tx2]-------------------------------[Tx3]--+
+2.44  +[Tx2]------------------------------[Tx3]--+
       |                                          |
-  78  |        7         4         1             |
+1.83  |        7         4         1             |
       |                                          |
-  52  |        8         5         2           [Rx]
+1.22  |        8         5         2             |
       |                                          |
-  26  |        9         6         3             |
+0.61  |        9         6         3             |
       |                                          |
-   0  +[Tx1]-------------------------------[Tx4]--+
-      0       36.6      73.2      109.8    126  146   X
+0.00  +[Tx1]------------------------------[Tx4]--+
+     0.00     0.91      1.83      2.74      3.66   X
 ```
 
-| Spot | X (in) | Y (in) | X (m) | Y (m) |
-|---|---|---|---|---|
-| 1 | 109.8 | 78.0 | 2.79 | 1.98 |
-| 2 | 109.8 | 52.0 | 2.79 | 1.32 |
-| 3 | 109.8 | 26.0 | 2.79 | 0.66 |
-| 4 | 73.2 | 78.0 | 1.86 | 1.98 |
-| 5 | 73.2 | 52.0 | 1.86 | 1.32 |
-| 6 | 73.2 | 26.0 | 1.86 | 0.66 |
-| 7 | 36.6 | 78.0 | 0.93 | 1.98 |
-| 8 | 36.6 | 52.0 | 0.93 | 1.32 |
-| 9 | 36.6 | 26.0 | 0.93 | 0.66 |
+| Spot | X (m) | Y (m) |
+|---|---|---|
+| 1 | 2.743 | 1.829 |
+| 2 | 2.743 | 1.219 |
+| 3 | 2.743 | 0.610 |
+| 4 | 1.829 | 1.829 |
+| 5 | 1.829 | 1.219 |
+| 6 | 1.829 | 0.610 |
+| 7 | 0.914 | 1.829 |
+| 8 | 0.914 | 1.219 |
+| 9 | 0.914 | 0.610 |
 
-All nodes mounted at the same height, around 1.2 m, antennas vertical. Deliberately no
-finer than a 3x3 grid, because expected error is on the order of a metre and a tighter
-grid would measure nothing resolvable.
+Two things here need a tape measure rather than an edit:
 
-**The two unit conventions must never coexist.** `config.json` is metres only. Inches
-appear only in physical setup notes like this one.
+- **`rx` is `[1.829, 1.219]`, which is exactly the room centre and exactly spot 5.** A
+  receiver cannot occupy the square a person stands on for ground truth. Either `rx` was
+  left at a centre default instead of measured, or spot 5 is unusable. The last
+  physically confirmed layout (2026-08-31) had the receiver on a wall at `[3.71, 1.32]` in
+  a 3.71 x 2.64 m room, which matches neither file now.
+- The MAC-to-corner mapping was read off the boards on 2026-08-31, but the corners
+  themselves changed in the live-demo reconfiguration. Confirm each board is at the corner
+  claimed above before quoting any error number.
 
-**The geometry lives in two files and nothing checks that they agree.**
-`python/room_locate/config.json` and `frontend/vite-project/src/config/room.ts` both hold
-the same node positions and the same nine spots. Change one, change the other.
-
-**Why Tx3 and Tx4 sit 20 inches off the Rx wall.** A weighted average can only land
-inside the shape formed by the four transmitter positions. With those two boards only 20
-inches from the far corners of the Rx wall, at X = 126 rather than X = 97, the column of
-spots nearest the Rx sat outside that shape and was unreachable no matter how the
-estimator was tuned. A synthetic tuning run confirmed it: error was worst on the row
-nearest the Rx and best on the far row, and the sweep picked `stretch = 1.0` because
-stretch pushes away from the Rx, which is the wrong direction for exactly the spots
-already worst. All nine spots now fall inside the transmitter box.
-
-**Watch on power-up.** Tx3 and Tx4 now sit about 55 inches from the Rx diagonally. If
-their `rssi` reads stronger than roughly -35 dBm the receiver may be saturating, which
-flattens the variation the algorithm depends on. Fix by dropping transmit power in
-firmware for all four, so the links stay comparable to each other.
+The MAC order here does not match `g_tx_macs` in `csi_recv_rx/main/app_main.c`, which
+lists `c9:74` before `c9:60`. That array only decides the link index in firmware log
+lines. The receiver, `room_locate.py` and the frontend all match on MAC, so the mismatch
+changes nothing. Do not "fix" it by editing one side alone.
 
 ## Data shapes
 
@@ -283,7 +353,7 @@ PRESENCE:{"t":351498442,"calibrating":0,"calib_phase":"none","calib_remaining":0
 ```
 
 The prefix exists so the JSON survives sharing a console with ordinary ESP-IDF logs. It
-is built by the `snprintf` block near the end of `csi_recv_slave/main/app_main.c`.
+is built by the `snprintf` block near the end of `csi_recv_rx/main/app_main.c`.
 
 **`t` is MICROseconds, despite the name.** `report_once` writes
 `esp_timer_get_time()` straight into the field, and that returns microseconds. Confirmed
@@ -325,6 +395,11 @@ One line per document, newline delimited, on stdout, about 2 per second.
 - `wander` can be slightly negative. `excess` clamps at zero.
 - A dead transmitter reports `alive: false` with zeros. Keys never disappear at runtime.
 - Each link runs raw to derived: `alive`, `wander`, `rssi`, then `excess`, `weight`.
+  Those five are the whole set. The firmware's `jitter`, `present` and `moving` are
+  deliberately absent: the estimator does not read them and the frontend does not want
+  them (see the comment in `types/room.ts`). `room_locate.py` emitted `present` and
+  `moving` anyway until 2026-09-04. Captures keep the full firmware payload, so
+  nothing is lost by leaving them out here.
 
 The shapes differ on purpose. The Rx output is a measurement; the room document is an
 interpretation. If the estimator is swapped for something else, the room document shape
@@ -352,13 +427,13 @@ diagnostic for loose antennas and browned-out nodes.
 
 **Known limitations, all of which belong in the writeup.**
 
-- One occupant only. Two bodies cannot be separated from four scalar numbers.
+- One occupant only. Two bodies cannot be separated from a handful of scalar numbers.
 - No range along a link. A disturbed link puts the person somewhere on an ellipse with
   the transmitter and receiver as focal points, not at a point.
-- The estimate can only land inside the shape formed by the four transmitter positions.
-  Moving Tx3 and Tx4 to X = 20 inches brought all nine spots inside that shape, but the
-  limitation itself remains: nothing can be reported behind the Rx wall or outside the
-  transmitter box.
+- The estimate can only land inside the polygon formed by the transmitter positions.
+  Nothing outside it is reachable, whatever the tuning says, so any room this is deployed
+  in has to place transmitters with the interesting floor inside that polygon. See The
+  placement constraint under Room geometry.
 - `confidence_radius` divides by the configured transmitter count, not the live count.
   With a dead link the circle reads slightly too confident.
 - All four links dying is indistinguishable from an empty room. The gate trips and the
@@ -368,32 +443,51 @@ diagnostic for loose antennas and browned-out nodes.
 
 Everything is one repository. Python at `examples/wifi_motion/python/room_locate/`,
 firmware at `examples/wifi_motion/firmware/` in three ESP-IDF projects: `csi_send_tx`,
-`csi_recv_slave` (the modified receiver), and `csi_recv_rx` (unmodified diagnostic).
+`csi_recv_rx` (the modified receiver), and `csi_recv_raw` (unmodified diagnostic).
 
 - `room_locate.py` — the locator. Pure transform functions, one `Locator` class holding
   the smoothed position, `Config` and `Estimate` dataclasses, serial and replay
-  iterators, two sinks. One file on purpose.
+  iterators, and `JsonSink` for the throttled `--emit` stream. One file on purpose. It
+  reads baselines and never measures them; that belongs to `tune.py`.
 - `record.py` — labeled recorder. Stamps a ground-truth spot number onto each frame.
   Labeled mode starts paused; type a spot number to begin, `p` to pause, `q` to stop.
   Writes one line per payload, so a spliced line lands in the capture as two frames.
   Lines that are not payloads (ESP-IDF logs, the ROM boot banner) go through verbatim,
   so a capture keeps the console context; a payload that nothing could be recovered from
-  is also kept verbatim. Parsing and serial framing are imported from `room_locate.py`
-  rather than duplicated, since the earlier duplicate copies drifted and both broke.
+  is also kept verbatim. Line classification and serial framing come from
+  `room_locate.py`: `parse_payloads` does the ANSI strip, the `PRESENCE:` split and the
+  decode, and `record.py` only decides what to write. That claim used to be half true.
+  The primitives were shared but the loop around them was copied, and the two copies
+  had already drifted in how they counted damage. Consolidated 2026-09-04.
 - `tune.py` — two-stage tuner. Stage one picks `gate` from an empty-room capture, stage
   two sweeps `sharpness` and `stretch` against labeled data and reports mean error in
   metres per combination plus a per-spot breakdown.
-- `config.json` — room geometry, transmitter positions, baselines, taped spots, and
-  every tuning knob. Tuning never edits code. `Config` carries a `spots` field so
-  `tune.py --write` round-trips it instead of deleting it.
+- `config.json` — **the file a new user edits.** Room extents, transmitter and receiver
+  coordinates, per-link baselines, the taped ground-truth spots, and every tuning knob.
+  Tuning never edits code. `Config` carries a `spots` field so `tune.py --write`
+  round-trips it instead of deleting it. Its frontend twin is
+  `frontend/vite-project/src/config/room.ts`, and the two are not checked against each
+  other. See Room geometry.
 
 Design choices made for debuggability, worth preserving:
 
-- `Estimate` carries every intermediate (`excess`, `weights`, pre-stretch `centroid`,
-  raw firmware readings) so a wrong dot is diagnosed by printing one object.
+- `Estimate` carries the intermediates that something reads (`excess`, `weights`, the
+  raw firmware readings) so a wrong dot is diagnosed by printing one object. It used to
+  carry the pre-stretch centroid too; nothing ever read it, so it was deleted
+  2026-09-04. Add an intermediate back when something needs it, not in advance.
 - `Estimate.explain()` prints one aligned line per update with the dominant link starred.
 - Diagnostics always go to stderr, so `--emit` can be piped safely.
 - Live and replay produce identical `Frame` objects, so there is one code path.
+- `Frame.links` is a dict keyed by transmitter MAC. It was a tuple, and every consumer
+  rebuilt the same MAC index before using it; `collect_raw` existed only to do that
+  conversion and is gone. `excess_wander` takes the `Frame` directly.
+- `tune.py` parses each capture once and sweeps over the frames in memory. The sharpness
+  x stretch grid is 36 cells plus a final pass for the winner, and `replay_errors` used
+  to take a path and re-read the file for every one of them. It takes frames now.
+- `parse_payloads` is the shared half: one console line in, a kind plus the decoded
+  payload dicts out. `record.py` stops there, because it wants the dicts to stamp a
+  spot number onto. `parse_line` wraps it and builds `Frame`s, downgrading a line to
+  `damaged` when a payload decoded as JSON but was not shaped like a frame.
 - `parse_line` classifies every line as `frame`, `noise` or `damaged`, and `_iter_parsed`
   tallies the three separately. **Only `PRESENCE:` lines are data**, so noise needs no
   log format enumerated: ESP-IDF logs at any level, ANSI colour escapes, the ROM boot
@@ -480,8 +574,10 @@ python3 room_locate.py --serial /dev/ttyACM0
 python3 room_locate.py --serial /dev/ttyACM0 --emit | peat-room-node publish
 ```
 
-`--calibrate` is redundant when `tune.py --gate` is used, since that measures baselines
-from the capture file. Recording first is better anyway, because the file is reusable.
+Baselines are measured only by `tune.py --gate`, from a capture file. `room_locate.py`
+had a `--calibrate SECONDS` flag that did the same thing off the live port; it was
+deleted 2026-09-04 as a second way to do one job. Recording first is better anyway,
+because the file is reusable and a live pass is not.
 
 The pipe connects Python's stdout to the Rust program's stdin. Only one process can hold
 a serial port open, so Python owns `/dev/ttyACM0` and the Rust node must not also try to
@@ -597,7 +693,7 @@ Consequences that matter:
 To find out what the deployed node accepts, run `peat-room-node publish --help` on the
 Pi. Do not quote the source tree.
 
-## The Rx firmware detector (csi_recv_slave)
+## The Rx firmware detector (csi_recv_rx)
 
 Folded in from the former `docs/FIRMWARE_NOTES.md`, deleted 2026-08-26. The full 585-line
 original is recoverable with
@@ -682,8 +778,8 @@ If the rate ever has to come down, `csi_recv_interval` must come up to match. 50
 with `csi_config.csi_recv_interval = 20`. Changing one without the other reproduces the
 failure above.
 
-Serial bandwidth is not the constraint it once was. `csi_recv_slave` sends two floats and
-two booleans per link at 10 Hz, roughly 2.5 KB/s. The raw CSV path in `csi_recv_rx` is a
+Serial bandwidth is not the constraint it once was. `csi_recv_rx` sends two floats and
+two booleans per link at 10 Hz, roughly 2.5 KB/s. The raw CSV path in `csi_recv_raw` is a
 different story: at 100 Hz with two transmitters it is about 260 KB/s and drops bytes, so
 power a transmitter down before reflashing the receiver with the diagnostic build.
 
@@ -770,8 +866,11 @@ Done:
 - `room_locate.py`, `record.py`, `tune.py`, `config.json` with all nine `spots` filled in
 - The `PRESENCE:` prefix bug in `room_locate.py` and `record.py`, fixed 2026-08-31. Both
   strip the prefix before testing for JSON, so real frames now parse.
-- Room geometry confirmed against the physical room 2026-08-31 and written into both
-  `config.json` and the frontend's `config/room.ts`. No placeholder MACs remain.
+- Geometry is fully configuration. `config.json` and the frontend's `config/room.ts` hold
+  room extents, node coordinates and the nine spots, and nothing in firmware, estimator or
+  dashboard hardcodes a dimension. Both files were confirmed against the physical room
+  2026-08-31, then edited for the live demo, so the layout they now describe has **not**
+  been re-measured. No placeholder MACs remain.
 - Python tooling copied to `~/csi-locate/` on the Pi and checksum-verified 2026-09-01.
 - **The whole chain runs end to end on synthetic data, 2026-09-01.** Pi publisher, QUIC
   replication, laptop watcher in WSL2, HTTP route, React dashboard, moving dot. Commands
@@ -799,6 +898,16 @@ Not done:
 
 - No real recorded data. Collection slipped from 2026-08-26 and still has not happened.
   This is the only part of the project that cannot be reconstructed later.
+- **The live-demo geometry has never been checked with a tape measure.** `rx` currently
+  sits at the room centre, which is also spot 5's coordinates, so at least one of the two
+  is wrong. See This deployment under Room geometry.
+- **An empty-room recording that is actually of an empty room.** The one the current
+  baselines and gate came from was not, and both values are guesses until it is redone.
+  This is five minutes of work and it gates every real accuracy number.
+- **`config.json` has to be copied to the Pi after any edit.** The Pi runs its own copy
+  at `~/csi-locate/config.json`, so a change in the repo does nothing until
+  `scp config.json kane@raspberrypi:~/csi-locate/` runs. The 2026-09-04 baseline and
+  gate edit has not been copied over.
 - **All four transmitters have never run at once through the Python tooling.** Only the
   one-link test of 2026-09-02.
 - The dashboard has never rendered a real measurement.
@@ -814,6 +923,14 @@ Known bugs:
   the top of the plot. Real data cannot do this, because `clamp_to_room` in
   `room_locate.py` holds the estimate inside the walls. Do not add clamping to the
   frontend, because it would hide a genuine upstream fault.
+- ~~`JsonSink` went silent for minutes after an Rx reboot.~~ **Fixed 2026-09-04.** The
+  throttle compared `est.t_ms` against a deadline built from the previous frame, and
+  `t` is uptime, so a reboot restarted it near zero and every frame then failed the
+  check until the old uptime came round again. Rebooting after 20 minutes up froze the
+  dashboard for 20 minutes. `JsonSink.write` now treats a step back further than one
+  interval as a new clock epoch, logs it once, and resyncs. This is the documented
+  reboot case, not an exotic one, and anything that resets the board triggers it,
+  including a host opening the serial port.
 - ~~`peat-room-node` intermittently reports unparseable frames.~~ **Misattributed, and
   fixed 2026-09-02.** The counter was `room_locate.py`'s (`unparseable so far: 1200`),
   not the Rust node's, which never complained once and published normally. The count was
@@ -825,6 +942,31 @@ Known bugs:
   object` at startup and occasionally after. Harmless so far, since the room still
   renders. Unexplained.
 
+**The baselines and the gate in `config.json` are a stopgap, not a measurement.**
+Tx1's baseline read `0.141703` against `0.00144`, `0.004473` and `0.016058` for the
+other three, roughly 14x the median of the set. `excess_wander` clamps at zero, so a
+baseline that high meant Tx1 could never contribute a weight: a four-transmitter rig
+was quietly running on three while the document still reported the link alive. The
+gate told the same story. `0.08` is `GATE_GRID[-1]`, which `stage_gate` returned as a
+fallback when no gate in the grid held false occupancy under 1%, and it reported that
+fallback in the same words it uses for a success. Both values come from one capture
+that was not of an empty room.
+
+On 2026-09-04, with no capture left on disk to re-measure from, Tx1 was set to
+`0.004473`, the median of the other three, and the gate to `0.01`, the `Config`
+default. The reasoning for the baseline is that all four boards are identical hardware
+at the same height, so a peer median is the least unreasonable guess. It is still a
+guess. **Neither number may be quoted as a measurement, and any accuracy figure
+computed on top of them is provisional.** Re-record an empty room and run
+`tune.py --gate ... --write` to replace both.
+
+Two guards were added at the same time so this cannot recur silently.
+`warn_baseline_outliers` in `room_locate.py` logs a warning at startup when any
+baseline exceeds `BASELINE_OUTLIER_RATIO` (10x) the median of the set, naming the link
+and saying it will contribute nothing; `Config.load` and `tune.py --gate` both call it.
+And `stage_gate` now says plainly when it fell back to the loosest gate instead of
+claiming it found one that works.
+
 All error numbers so far, about 1.26 m mean, come from a synthetic capture with an
 invented disturbance model. They prove the tuner runs. They are **not** a prediction of
 real accuracy and must not be quoted as a result.
@@ -834,9 +976,14 @@ real accuracy and must not be quoted as a result.
 Settled 2026-08-26: single-port versus two-port, polling over WebSockets, and that
 `peat-transport` is not used.
 
-Settled 2026-08-31: coordinate orientation, which MAC is which transmitter, and the exact
-Tx3 and Tx4 offset. See Room geometry above. The frame changed in the process, so any
-coordinate written down before that date is in the old mirrored frame and is wrong.
+Settled 2026-08-31: coordinate orientation and which MAC is which transmitter. See Room
+geometry above. The frame changed in the process, so any coordinate written down before
+that date is in the old mirrored frame and is wrong.
+
+Settled 2026-09-04: geometry is user configuration, not a project constant. Transmitter
+placement, room extents and node count come from `config.json` and `room.ts`, and the
+docs describe the procedure rather than only this room's numbers. Anything that would
+bake a dimension into code is out.
 
 1. **Fewer than three live links.** Options: dashboard warning, or the locator refuses to
    report occupancy. Related limitation: all four links dying is indistinguishable from

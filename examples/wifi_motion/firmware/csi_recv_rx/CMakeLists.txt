@@ -7,4 +7,4 @@ add_compile_options(-Wno-error=strict-aliasing)
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
-project(csi_recv_slave)
+project(csi_recv_rx)

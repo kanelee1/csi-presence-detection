@@ -1,13 +1,12 @@
-# wifi_motion firmware guide
+# wifi_motion guide
 
-Three standalone ESP-IDF projects across five Seeed XIAO ESP32S3 boards. `cd`
-into a project directory before running `idf.py`.
+CSI capture example project that uses 4 Tx nodes to broadcast to a single Rx node. This repo holds the firmware required to be flashed on each ESP32-S3 device, the python-based localization scripts that run on the raspberry pi, and the frontend Vite + React project for displaying results.
 
-Deployment shape is **4 TX + 1 RX**: four boards run `csi_send_tx`, one runs
-`csi_recv_slave`. All five boards are flashed, and the receiver sees all four
-transmitters. `csi_recv_rx` is the testing build for checking a single link with
-raw CSI (no `esp-radar` component); flash it onto the receiver board temporarily
-when a verdict needs checking against real waveforms.
+The goal of this project is to allow users to be able to monitor an indoor environment for the presence of a human while also being able to view their rough coordinates within that environment. Currently, the system is only able to accurately locate 1 occupant and you must specify the room dimensions and node positions prior to running the live demo. 
+
+Instructions for testing this system are provided in the `/docs` directory.
+
+## Current architecture
 
 ```
 [Tx 1]---ESP-NOW---\
@@ -16,20 +15,69 @@ when a verdict needs checking against real waveforms.
 [Tx 4]---ESP-NOW----/
 ```
 
-<img src="docs/diagrams/data-flow.drawio.png" alt="Data flow: four transmitters send ESP-NOW to a single Rx, which sends over USB/JTAG to the Pi, which syncs to user devices over peat-mesh." height="440" />
-
 ## Related docs
 
 This README covers the firmware only. The rest of the project lives alongside it:
 
-- `CLAUDE.md` at the repository root: room geometry, the position algorithm, the data shapes, Pi setup, the web UI plan, current status, and the firmware background. `TASKS.md`, `docs/PLAN.md` and `docs/FIRMWARE_NOTES.md` were deleted 2026-08-26 and folded into it. The original firmware notes are recoverable with `git show 9faf44f:examples/wifi_motion/docs/FIRMWARE_NOTES.md`.
+- `CLAUDE.md` at the repository root: how to configure a room, the position algorithm, the data shapes, Pi setup, the web UI plan, current status, and the firmware background. `TASKS.md`, `docs/PLAN.md` and `docs/FIRMWARE_NOTES.md` were deleted 2026-08-26 and folded into it. The original firmware notes are recoverable with `git show 9faf44f:examples/wifi_motion/docs/FIRMWARE_NOTES.md`.
 - `README.md` at the repository root: system overview, architecture, and the design decisions behind this shape.
-- `python/room_locate/`: the Pi-side locator. `room_locate.py` turns the per-link numbers below into an (x, y) position, `record.py` captures labeled ground-truth data, `tune.py` fits the knobs against it, and `config.json` holds the room geometry in metres.
+- `python/room_locate/`: the Pi-side locator. `room_locate.py` turns the per-link numbers below into an (x, y) position, `record.py` captures labeled ground-truth data, and `tune.py` fits the knobs against it. `config.json` is the file a new user edits: room extents, node coordinates, baselines, ground-truth spots and tuning knobs, all in metres.
 - `python/tools/json_parser.py`: pretty-prints the receiver's serial output for eyeballing a live link.
 
 Note for anyone writing a parser: the receiver's lines carry a `PRESENCE:` prefix
 ahead of the JSON, so the prefix has to be stripped before decoding. See the
-`csi_recv_slave` section below.
+`csi_recv_rx` section below.
+
+## Deploying in your own room
+
+**No room dimension appears anywhere in the C.** The firmware measures links,
+not positions. Room size, node coordinates and the ground-truth grid live in two
+config files on the host side, so running this system in a different space means
+measuring that space and editing those files. Reflashing is only needed to teach
+the receiver a new set of transmitter MACs.
+
+What changes per room:
+
+| Where | What | Why |
+|---|---|---|
+| `firmware/csi_recv_rx/main/app_main.c`, `g_tx_macs[]` | one row per transmitter MAC | the receiver registers one `esp_radar` peer per MAC and drops frames from anything else |
+| `python/room_locate/config.json` | `room`, `rx`, `tx`, `spots`, and the tuning knobs | the locator reads geometry from here |
+| `frontend/vite-project/src/config/room.ts` | `widthM`, `heightM`, `nodes`, `spots` | the dashboard draws from here |
+
+The two config files hold the same node positions and the same spots, and
+**nothing checks that they agree**. Change one, change the other.
+
+Order of operations for a fresh room:
+
+1. Flash every transmitter with `csi_send_tx`. One binary covers all of them:
+   each board derives its own `1a:00:00:00:XX:YY` from its factory MAC and logs
+   it at boot, so there is no per-board edit and no MAC to invent.
+2. Collect those MACs from the boot logs, put them in `g_tx_macs[]`, then flash
+   `csi_recv_rx`. `LINK_COUNT` is `sizeof(g_tx_macs) / sizeof(g_tx_macs[0])`,
+   so the transmitter count follows the array and nothing else needs updating.
+3. Measure the floor and the node positions in metres, origin at one floor
+   corner, and write them into both config files. Measuring the receiver matters
+   as much as the transmitters, because the estimator pushes its output away
+   from the receiver position.
+4. Press **BOOT** on the receiver to calibrate an empty room. This is not
+   optional and it is not restorable from flash. Details under `csi_recv_rx`
+   below.
+5. Record an empty room with `record.py`, record a labeled grid if you taped
+   one, then run `tune.py`. Baselines, `gate`, `sharpness` and `stretch` are
+   per-room, and none of the checked-in values transfer.
+
+Transmitter placement is not a free choice. The estimator is a weighted average
+of transmitter positions, so **it can only report a position inside the polygon
+those transmitters form.** Corners cover the most floor. Transmitters clustered
+on one wall leave the opposite side unreachable no matter how the tuner is run.
+Four at the room corners is the layout with the fewest surprises. `CLAUDE.md`
+covers this under Room geometry.
+
+Two radio settings are fixed in firmware rather than configured, and must match
+between `csi_send_tx` and `csi_recv_rx`: **channel 11** and **HT40**
+bandwidth. Change one side only and the receiver goes silent. Channel is about
+local interference rather than room shape, so it is worth changing in a
+congested building, in both projects together.
 
 ## `firmware/csi_send_tx/` (transmitter, Tx)
 
@@ -47,14 +95,15 @@ never listens for a reply.
 | `.clangd` | Strips GCC-only flags so clangd can index the tree. |
 | `README.md` | Project readme. |
 
-Two constants must match `csi_recv_slave`: channel 11 and HT40 bandwidth. The
+Two constants must match `csi_recv_rx`: channel 11 and HT40 bandwidth. The
 MAC does **not** have to match. The receiver lists all four transmitters in its
 own table.
 
 After flashing a new transmitter, copy the MAC it logs at boot into `g_tx_macs[]`
-in `csi_recv_slave/main/app_main.c`.
+in `csi_recv_rx/main/app_main.c`, and into both host config files. Full
+procedure under Deploying in your own room above.
 
-## `firmware/csi_recv_slave/` (receiver, Rx)
+## `firmware/csi_recv_rx/` (receiver, presence detection)
 
 Based on `XIAO_esp-csi/examples/room_presence_detection/recv_slave`, with the
 ESP-NOW report path and WS2812 LED removed and a prefixed-JSON protocol added. It
@@ -108,10 +157,10 @@ PRESENCE:{
 }
 ```
 
-## `firmware/csi_recv_rx/` (receiver, raw CSI)
+## `firmware/csi_recv_raw/` (receiver, raw CSI)
 
 A copy of `examples/get-started/csi_recv`. Same hardware role as
-`csi_recv_slave`. Reflash the receiver board with this one when the on-device
+`csi_recv_rx`. Reflash the receiver board with this one when the on-device
 verdicts need checking against real waveforms. It makes no presence decision. It
 prints one CSV line per received packet, readable by
 `examples/get-started/tools/csi_viewer.html` and `csi_data_read_parse.py`.
@@ -143,7 +192,7 @@ a `menuconfig` change rather than editing `sdkconfig` by hand.
 ## Building
 
 ```powershell
-cd firmware/<project>                        # csi_recv_rx, csi_send_tx, or csi_recv_slave
+cd firmware/<project>                        # csi_recv_raw, csi_send_tx, or csi_recv_rx
 idf.py set-target esp32s3                     # set target board
 idf.py build                                  # build project
 idf.py -p <connected port> flash monitor      # flash board and monitor; Ctrl-] exits monitor

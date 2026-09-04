@@ -16,8 +16,9 @@ happens on connect, is written out as two. Lines that are not payloads at all, m
 ESP-IDF logs and the ROM boot banner, go through verbatim so a capture keeps the console
 context next to the data. room_locate.py classifies those as noise on replay.
 
-Parsing and serial framing are imported from room_locate.py rather than duplicated. The
-two files are always copied to the Pi together.
+Line classification and serial framing come from room_locate.py: parse_payloads does
+the ANSI strip, the PRESENCE: split and the decode, and this file only decides what to
+write. The two are always copied to the Pi together.
 """
 
 from __future__ import annotations
@@ -30,12 +31,10 @@ import threading
 import time
 
 from room_locate import (
-    ANSI_RE,
     PRESENCE_PREFIX,
-    decode_payload,
     iter_lines_or_idle,
     log,
-    payload_starts,
+    parse_payloads,
 )
 
 
@@ -101,12 +100,11 @@ def main() -> None:
             # 2. one line of serial, or None while the port is quiet
             if line is None:
                 continue
-            text = ANSI_RE.sub("", line).strip()
+            kind, text, payloads = parse_payloads(line)
             if not text or paused:
                 continue
 
-            starts = payload_starts(text)
-            if not starts:
+            if kind == "noise":
                 out.write(text + "\n")
                 out.flush()
                 noise += 1
@@ -114,26 +112,21 @@ def main() -> None:
 
             # Re-serialized rather than passed through, because one line can carry more
             # than one payload and a capture is only replayable at one frame per line.
-            kept = 0
-            for start in starts:
-                raw = decode_payload(text, start)
-                if raw is None:
-                    continue
+            for raw in payloads:
                 if spot is not None:
                     raw["spot"] = spot
                 out.write(PRESENCE_PREFIX + json.dumps(raw, separators=(",", ":")) + "\n")
-                kept += 1
 
-            if kept < len(starts):
+            if kind == "damaged":
                 damaged += 1
-                if kept == 0:
+                if not payloads:
                     # Nothing survived, so keep the line verbatim to be inspected later.
                     out.write(text + "\n")
             out.flush()
 
-            written += kept
+            written += len(payloads)
             key = "unlabeled" if spot is None else str(spot)
-            counts[key] = counts.get(key, 0) + kept
+            counts[key] = counts.get(key, 0) + len(payloads)
 
             if written >= next_log:
                 next_log = written + 100

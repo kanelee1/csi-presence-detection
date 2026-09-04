@@ -12,25 +12,24 @@ instead, so the table stays still and only the numbers move.
 
 Ctrl-C to stop. Nothing else may hold the port -- close idf.py monitor first.
 
-Every field in the JSON is shown. Two things are derived on top, because a raw
-wander/jitter number says nothing on its own:
+Every field in the JSON is shown, plus one derived column:
 
-  bar   The value the metric has to exceed to trip its verdict. The firmware
-        tests `value * sensitivity > threshold`, so the bar is th / sens.
-  %     value / bar. The verdict trips at 100%, which makes "how close did I
-        get" a single readable number.
+  peak  The highest value seen since the program started. This is the one to
+        watch while walking around. A walk past a link lasts a fraction of a
+        second and the screen redraws slower than the data arrives, so the
+        instantaneous value you happen to catch is not the one that decides
+        anything. Peaks reset whenever a calibration pass starts.
 
-  peak  The highest value seen since the program started, and its own %. This
-        is the one to watch while walking around: if peak jitter never reaches
-        100%, `moving` cannot fire and no amount of walking will change that.
-        Peaks reset whenever a calibration pass starts.
+Judging whether a value is high enough to trip a verdict needs the threshold,
+and the PRESENCE line does not carry `wander_th`/`jitter_th`. The receiver logs
+them at boot and after each calibration pass. The firmware tests
+`value * sensitivity > threshold`, so divide threshold by sensitivity to get the
+bar, and compare by hand. A larger sensitivity lowers the bar.
 
-The peak-hold works against the firmware as it stands. The bar and % columns do
-not: `wander_th`/`jitter_th` are not in the PRESENCE line, so they read `--`
-until the firmware is extended to send them -- which is a change to a line shape
-other people parse, so it needs agreeing first. Meanwhile the thresholds are in
-the receiver's boot log and in the line it prints after each calibration pass;
-divide by the sensitivity there to get the bar by hand.
+This program used to print that bar and a percentage against it. Both always
+read `--`, because the thresholds have never been in the line, and putting them
+there changes a shape several parsers depend on. The columns were deleted rather
+than left waiting: `git log` has them if the firmware ever sends the thresholds.
 '''
 
 import json
@@ -79,39 +78,9 @@ def draw(lines, height=[0]):
     height[0] = len(lines)
 
 
-def bar_of(link, kind):
-    '''The value `kind` must exceed to trip, or None if the firmware is older.
-
-    Mirrors the firmware test `value * sensitivity > threshold`. Note this means
-    a LARGER sensitivity lowers the bar, i.e. makes the link more sensitive --
-    the opposite of what docs/FIRMWARE_NOTES.md line 570 claims.
-    '''
-    threshold = link.get(kind + '_th')
-    sensitivity = link.get(kind + '_sens')
-    if threshold is None or not sensitivity:
-        return None
-    return threshold / sensitivity
-
-
-def metric_line(kind, value, bar, peak):
-    '''One metric as: current value, its bar, and the peak-hold, each with a %.
-
-    The derived fields are formatted as strings first so the two branches come
-    out the same width -- otherwise the columns shift the moment you point this
-    at older firmware.
-    '''
-    if bar:
-        bar_s = '{:.6f}'.format(bar)
-        pct_s = '{:>5.0f}%'.format(100.0 * value / bar)
-        peak_pct_s = '{:>5.0f}%'.format(100.0 * peak / bar)
-    else:
-        # No threshold in the JSON: show what we have rather than nothing.
-        bar_s = '{:>8}'.format('--')
-        pct_s = '{:>5}%'.format('--')
-        peak_pct_s = '{:>5}%'.format('--')
-
-    return '   {:<6} {:.6f}   bar {} {}   peak {:.6f} {}'.format(
-        kind, value, bar_s, pct_s, peak, peak_pct_s)
+def metric_line(kind, value, peak):
+    '''One metric: the current value and the highest seen since calibration.'''
+    return '   {:<6} {:.6f}   peak {:.6f}'.format(kind, value, peak)
 
 
 def frame_lines(data):
@@ -145,8 +114,8 @@ def frame_lines(data):
         # wander drives `present`; jitter drives `moving`, and `moving` is also
         # gated on `present` being true, so a jitter over 100% is necessary but
         # not sufficient.
-        lines.append(metric_line('wander', wander, bar_of(link, 'wander'), peak['wander']))
-        lines.append(metric_line('jitter', jitter, bar_of(link, 'jitter'), peak['jitter']))
+        lines.append(metric_line('wander', wander, peak['wander']))
+        lines.append(metric_line('jitter', jitter, peak['jitter']))
 
     return lines
 

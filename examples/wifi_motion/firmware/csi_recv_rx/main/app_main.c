@@ -39,7 +39,7 @@
 
 #include "esp_radar.h"
 
-static const char *TAG = "csi_recv_slave";
+static const char *TAG = "csi_recv_rx";
 
 /* Must match csi_send_tx. All boards have to agree or the receiver hears nothing.
  * These also happen to be the ESP_RADAR_WIFI_CONFIG_DEFAULT() values, so the Wi-Fi

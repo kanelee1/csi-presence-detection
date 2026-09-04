@@ -8,7 +8,9 @@ estimates a rough (x, y) for a single occupant, and emits a room-state JSON line
     python room_locate.py --replay data/walk.jsonl                  # no hardware needed
     python room_locate.py --serial /dev/ttyACM0                      # live, human-readable
     python room_locate.py --serial /dev/ttyACM0 --emit | peat-room-node publish
-    python room_locate.py --serial /dev/ttyACM0 --calibrate 300      # 5 min empty room
+
+Baselines are not measured here. Record an empty room with record.py and run
+`tune.py --gate`, which measures them from the capture and writes config.json.
 
 Everything on stdout is machine output. Diagnostics always go to stderr, so
 --emit can be piped without corrupting the stream.
@@ -22,7 +24,7 @@ import re
 import statistics
 import sys
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from typing import Iterator
 
 
@@ -40,22 +42,24 @@ class Link:
 
     mac: str
     wander: float
-    jitter: float
     rssi: int
     alive: bool
-    # The firmware's own verdicts. Nothing in the estimator reads these; they are carried
-    # through to the document so a dashboard can show what the Rx thought, next to what
-    # the locator decided. Default False so older captures still parse.
-    present: bool = False
-    moving: bool = False
+    # The firmware also sends `jitter`, `present` and `moving`. Deliberately not here:
+    # nothing in the estimator or the dashboard reads them and the room document does
+    # not carry them. Captures keep the raw payload, so they are not lost.
 
 
 @dataclass(frozen=True)
 class Frame:
-    """One line from the Rx. Links not listed in config.tx are dropped at parse time."""
+    """One line from the Rx, keyed by transmitter MAC.
+
+    Links not listed in config.tx are dropped at parse time. Keyed rather than a
+    sequence because every consumer looks links up by MAC; a tuple meant each one
+    rebuilt the same index first.
+    """
 
     t_ms: int
-    links: tuple[Link, ...]
+    links: dict[str, Link]
     spot: int | None = None  # ground-truth label, present only in recordings
 
 
@@ -70,7 +74,7 @@ class Config:
     baseline: dict[str, float]
     # Ground-truth taped positions, keyed by label. Used only by tune.py, but it lives
     # here so `--write` round-trips it instead of deleting it.
-    spots: dict[str, tuple[float, float]] = field(default_factory=dict)
+    spots: dict[int, tuple[float, float]] = field(default_factory=dict)
     sharpness: float = 2.0
     stretch: float = 1.3
     gate: float = 0.01
@@ -87,35 +91,22 @@ class Config:
         raw["rx"] = tuple(raw["rx"])
         raw["tx"] = {mac: tuple(xy) for mac, xy in raw["tx"].items()}
         raw.setdefault("baseline", {})
-        raw["spots"] = {k: tuple(v) for k, v in raw.get("spots", {}).items()}
+        # int keys, because tune.py matches them against Frame.spot. JSON object keys
+        # are always strings, and json.dump turns ints back into strings on the way out.
+        raw["spots"] = {int(k): tuple(v) for k, v in raw.get("spots", {}).items()}
         cfg = Config(**raw)
         missing = set(cfg.tx) - set(cfg.baseline)
         if missing:
             log(f"warning: no baseline for {sorted(missing)}, assuming 0.0")
+        warn_baseline_outliers(cfg)
         return cfg
 
     def save(self, path: str) -> None:
-        body = {
-            "room_id": self.room_id,
-            "room": list(self.room),
-            "rx": list(self.rx),
-            "tx": {mac: list(xy) for mac, xy in self.tx.items()},
-            "baseline": self.baseline,
-            "spots": {k: list(v) for k, v in self.spots.items()},
-            "sharpness": self.sharpness,
-            "stretch": self.stretch,
-            "gate": self.gate,
-            "smoothing": self.smoothing,
-            "radius_max": self.radius_max,
-            "radius_min": self.radius_min,
-            "write_hz": self.write_hz,
-        }
+        """Every field, in declaration order. asdict rather than a hand-written body,
+        so a knob added to Config cannot be silently dropped on the way out."""
         with open(path, "w") as f:
-            json.dump(body, f, indent=2)
+            json.dump(asdict(self), f, indent=2)
             f.write("\n")
-
-    def with_baselines(self, baseline: dict[str, float]) -> "Config":
-        return replace(self, baseline=baseline)
 
 
 @dataclass(frozen=True)
@@ -129,7 +120,6 @@ class Estimate:
     radius: float
     excess: dict[str, float]  # wander minus baseline, clamped at 0
     weights: dict[str, float]  # excess ** sharpness, normalized to sum 1
-    centroid: tuple[float, float]  # before stretch, before smoothing
     raw: dict[str, Link | None]  # from the firmware; None means the link went missing
 
     def explain(self) -> str:
@@ -178,8 +168,6 @@ def _link_json(link: Link | None, excess: float, weight: float) -> dict:
     """A missing link reports alive=false rather than vanishing from the document."""
     return {
         "alive": bool(link and link.alive),
-        "present": bool(link and link.present),
-        "moving": bool(link and link.moving),
         "wander": round(link.wander, 6) if link else 0.0,
         "rssi": link.rssi if link else 0,
         "excess": round(excess, 6),
@@ -191,16 +179,46 @@ def _link_json(link: Link | None, excess: float, weight: float) -> dict:
 # Pure functions. Import them into a notebook and call them one at a time.
 
 
-def collect_raw(frame: Frame, config: Config) -> dict[str, Link | None]:
-    """One entry per configured transmitter. None means that link was absent this frame."""
-    by_mac = {link.mac: link for link in frame.links}
-    return {mac: by_mac.get(mac) for mac in config.tx}
+# A baseline this many times the median of the set is treated as a bad measurement
+# rather than a quiet link. See warn_baseline_outliers.
+BASELINE_OUTLIER_RATIO = 10.0
 
 
-def excess_wander(raw: dict[str, Link | None], config: Config) -> dict[str, float]:
-    """wander - baseline, clamped at 0. A dead or missing link contributes nothing."""
+def warn_baseline_outliers(config: Config) -> list[str]:
+    """Warn about a baseline far above its peers, and return the MACs flagged.
+
+    This failure is silent and expensive. excess_wander clamps at zero, so a baseline
+    sitting above a link's live wander means that link never earns a weight again: the
+    estimate quietly drops to the remaining transmitters while the document still
+    reports the link alive. Standing near a node during the empty-room recording is the
+    usual cause. Compared against the median rather than the mean, so one bad link
+    cannot drag the reference up to meet itself.
+    """
+    values = {mac: config.baseline.get(mac, 0.0) for mac in config.tx}
+    if len(values) < 3:
+        return []
+    middle = statistics.median(values.values())
+    if middle <= 0.0:
+        return []
+    flagged = [m for m, v in values.items() if v > middle * BASELINE_OUTLIER_RATIO]
+    for mac in sorted(flagged):
+        log(
+            f"warning: baseline {values[mac]:.6f} for {mac} is "
+            f"{values[mac] / middle:.0f}x the median {middle:.6f}. That link will "
+            f"contribute nothing to the estimate. Re-record an empty room and re-run "
+            f"tune.py --gate."
+        )
+    return sorted(flagged)
+
+
+def excess_wander(frame: Frame, config: Config) -> dict[str, float]:
+    """wander - baseline, clamped at 0, one entry per configured transmitter.
+
+    A link that is dead, or absent from this frame entirely, contributes nothing.
+    """
     out: dict[str, float] = {}
-    for mac, link in raw.items():
+    for mac in config.tx:
+        link = frame.links.get(mac)
         if link is None or not link.alive:
             out[mac] = 0.0
         else:
@@ -265,10 +283,11 @@ class Locator:
 
     def update(self, frame: Frame) -> Estimate:
         cfg = self._config
-        raw = collect_raw(frame, cfg)
-        excess = excess_wander(raw, cfg)
+        # One entry per configured transmitter, None where the link was absent, so the
+        # document reports a dead transmitter rather than dropping the key.
+        raw: dict[str, Link | None] = {mac: frame.links.get(mac) for mac in cfg.tx}
+        excess = excess_wander(frame, cfg)
         weights = normalized_weights(excess, cfg.sharpness)
-        centre = centroid(weights, cfg.tx)
 
         if sum(excess.values()) < cfg.gate:
             # Forget the old position so re-entry does not drag the dot across the room.
@@ -281,10 +300,10 @@ class Locator:
                 radius=cfg.radius_max,
                 excess=excess,
                 weights=weights,
-                centroid=centre,
                 raw=raw,
             )
 
+        centre = centroid(weights, cfg.tx)
         point = clamp_to_room(stretch_from_rx(centre, cfg.rx, cfg.stretch), cfg.room)
         if self._last is not None:
             a = cfg.smoothing
@@ -302,7 +321,6 @@ class Locator:
             radius=confidence_radius(weights, cfg),
             excess=excess,
             weights=weights,
-            centroid=centre,
             raw=raw,
         )
 
@@ -310,7 +328,7 @@ class Locator:
 # ---------------------------------------------------------------- edges
 
 # The Rx tags every JSON line with this so it survives sharing a console with ordinary
-# ESP-IDF logs. Built by the snprintf block at the end of csi_recv_slave/main/app_main.c.
+# ESP-IDF logs. Built by the snprintf block at the end of csi_recv_rx/main/app_main.c.
 # record.py imports this rather than keeping a second copy, so the two cannot drift.
 PRESENCE_PREFIX = "PRESENCE:"
 
@@ -371,28 +389,27 @@ def decode_payload(text: str, start: int) -> dict | None:
 def build_frame(raw: dict, config: Config) -> Frame | None:
     """A Frame from one decoded payload. None if the payload is not shaped like one."""
     try:
-        links = tuple(
-            Link(
+        links = {
+            item["mac"]: Link(
                 mac=item["mac"],
                 wander=float(item["wander"]),
-                jitter=float(item.get("jitter", 0.0)),
                 rssi=int(item.get("rssi", 0)),
                 alive=bool(item.get("alive", 1)),
-                present=bool(item.get("present", 0)),
-                moving=bool(item.get("moving", 0)),
             )
             for item in raw["links"]
             if item.get("mac") in config.tx
-        )
+        }
         return Frame(t_ms=int(raw["t"]) // US_PER_MS, links=links, spot=raw.get("spot"))
     except (ValueError, KeyError, TypeError):
         return None
 
 
-def parse_line(line: str, config: Config) -> tuple[str, tuple[Frame, ...]]:
-    """Classify one serial line and pull every frame out of it. Never raises.
+def parse_payloads(line: str) -> tuple[str, str, tuple[dict, ...]]:
+    """Classify one console line and decode every payload in it. Never raises.
 
-    Returns "frame", "noise" or "damaged", together with the frames recovered.
+    Returns the kind, the line with ANSI escapes and surrounding space stripped, and
+    the payloads that decoded. The kind is "noise" when the line carries no payload at
+    all, "damaged" when at least one payload failed to decode, "frame" otherwise.
 
     Only PRESENCE: lines are data. Everything else on this console is noise by
     definition: ESP-IDF logs at any level, the ROM boot banner, panic backtraces.
@@ -400,23 +417,36 @@ def parse_line(line: str, config: Config) -> tuple[str, tuple[Frame, ...]]:
     log format has to be enumerated. The old rule counted every non-JSON line as a
     failure, which buried one real fault under a thousand ordinary warnings.
 
-    A line whose payloads do not all decode is "damaged" even when one of them did, so
-    a partial recovery still gets reported.
+    This is the half record.py needs. It wants the payload dicts so it can stamp a spot
+    number on and write them back out, not the Frames parse_line builds. Both used to
+    carry their own copy of this loop and the two had already drifted.
     """
     text = ANSI_RE.sub("", line).strip()
     starts = payload_starts(text) if text else []
     if not starts:
-        return "noise", ()
+        return "noise", text, ()
+    payloads = tuple(
+        p for p in (decode_payload(text, start) for start in starts) if p is not None
+    )
+    kind = "frame" if len(payloads) == len(starts) else "damaged"
+    return kind, text, payloads
 
-    frames = []
-    for start in starts:
-        raw = decode_payload(text, start)
-        frame = build_frame(raw, config) if raw is not None else None
-        if frame is not None:
-            frames.append(frame)
 
-    kind = "frame" if len(frames) == len(starts) else "damaged"
-    return kind, tuple(frames)
+def parse_line(line: str, config: Config) -> tuple[str, tuple[Frame, ...]]:
+    """parse_payloads, with each payload turned into a Frame.
+
+    A payload that decodes as JSON but is not shaped like a frame downgrades the line to
+    "damaged", the same as one that did not decode, so a partial recovery still shows up.
+    """
+    kind, _, payloads = parse_payloads(line)
+    if kind == "noise":
+        return kind, ()
+    frames = tuple(
+        f for f in (build_frame(p, config) for p in payloads) if f is not None
+    )
+    if len(frames) != len(payloads):
+        kind = "damaged"
+    return kind, frames
 
 
 def _iter_parsed(lines: Iterator[str], config: Config, source: str) -> Iterator[Frame]:
@@ -486,13 +516,6 @@ def iter_lines_or_idle(ser, chunk: int = 4096) -> Iterator[str | None]:
             del buf[:]
 
 
-def iter_lines(ser, chunk: int = 4096) -> Iterator[str]:
-    """iter_lines_or_idle with the idle ticks swallowed. Complete lines only."""
-    for line in iter_lines_or_idle(ser, chunk):
-        if line is not None:
-            yield line
-
-
 def iter_serial(port: str, baud: int, config: Config) -> Iterator[Frame]:
     import serial  # imported here so --replay works without pyserial installed
 
@@ -502,44 +525,14 @@ def iter_serial(port: str, baud: int, config: Config) -> Iterator[Frame]:
         # was draining the port, which would otherwise arrive spliced onto a live one.
         ser.reset_input_buffer()
         log(f"reading {port} at {baud}")
-        yield from _iter_parsed(iter_lines(ser), config, port)
+        lines = (line for line in iter_lines_or_idle(ser) if line is not None)
+        yield from _iter_parsed(lines, config, port)
 
 
 def iter_recording(path: str, config: Config) -> Iterator[Frame]:
     """Same Frames from a saved capture. Identical downstream code path to iter_serial."""
     with open(path) as f:
         yield from _iter_parsed(iter(f), config, path)
-
-
-def measure_baselines(
-    frames: Iterator[Frame], seconds: int, config: Config
-) -> dict[str, float]:
-    """Median wander per link over an empty room. Median survives an accidental walk-through."""
-    samples: dict[str, list[float]] = {mac: [] for mac in config.tx}
-    deadline = time.monotonic() + seconds
-    log(f"calibrating for {seconds}s, keep the room empty")
-    for frame in frames:
-        for link in frame.links:
-            if link.alive and link.mac in samples:
-                samples[link.mac].append(link.wander)
-        if time.monotonic() >= deadline:
-            break
-    out: dict[str, float] = {}
-    for mac, values in samples.items():
-        if values:
-            out[mac] = round(statistics.median(values), 6)
-            log(f"  {mac}  median={out[mac]:.6f}  n={len(values)}")
-        else:
-            out[mac] = 0.0
-            log(f"  {mac}  NO SAMPLES, check that this transmitter is running")
-    return out
-
-
-class PrintSink:
-    """est.explain() to stdout. What you stare at while tuning."""
-
-    def write(self, est: Estimate) -> None:
-        print(est.explain(), flush=True)
 
 
 class JsonSink:
@@ -553,7 +546,18 @@ class JsonSink:
         self._next_ms: float | None = None
 
     def write(self, est: Estimate) -> None:
-        if self._next_ms is not None and est.t_ms < self._next_ms:
+        behind = self._next_ms is not None and est.t_ms < self._next_ms
+        # A step back further than one interval is not throttling, it is the Rx clock
+        # restarting. `t` is uptime, so a reboot returns it to near zero. Without this
+        # the throttle sits waiting for the old uptime to come round again and the
+        # document stream goes silent for as long as the board had been up.
+        if behind and est.t_ms < self._next_ms - self._interval_ms:
+            log(
+                f"Rx clock went backwards to {est.t_ms} ms (reboot?), "
+                f"resyncing the {self._config.write_hz} Hz throttle"
+            )
+            behind = False
+        if behind:
             return
         self._next_ms = est.t_ms + self._interval_ms
         print(est.to_json(self._config), flush=True)
@@ -568,12 +572,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--serial", help="serial port, e.g. /dev/ttyACM0")
     p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--replay", help="saved capture, one JSON object per line")
-    p.add_argument(
-        "--calibrate",
-        type=int,
-        metavar="SECONDS",
-        help="measure empty-room baselines and write them to --config",
-    )
     p.add_argument(
         "--emit",
         action="store_true",
@@ -595,21 +593,19 @@ def main() -> None:
         else iter_serial(args.serial, args.baud, config)
     )
 
-    if args.calibrate:
-        updated = config.with_baselines(measure_baselines(frames, args.calibrate, config))
-        updated.save(args.config)
-        log(f"baselines written to {args.config}")
-        return
-
     locator = Locator(config)
-    sink = JsonSink(config) if args.emit else PrintSink()
+    sink = JsonSink(config) if args.emit else None
     log(
         f"room={config.room_id} tx={len(config.tx)} sharpness={config.sharpness} "
         f"stretch={config.stretch} gate={config.gate}"
     )
 
     for frame in frames:
-        sink.write(locator.update(frame))
+        est = locator.update(frame)
+        if sink is not None:
+            sink.write(est)
+        else:
+            print(est.explain(), flush=True)
 
 
 if __name__ == "__main__":

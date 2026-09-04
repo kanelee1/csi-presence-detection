@@ -17,10 +17,10 @@
  *
  * Broadcasts a 4-byte ESP-NOW packet 100 times a second on a fixed channel, at a
  * fixed PHY rate, from a per-board MAC. It never joins a network and never listens
- * for a reply; csi_recv_slave measures the CSI of these packets, runs esp-radar on
+ * for a reply; csi_recv_rx measures the CSI of these packets, runs esp-radar on
  * it, and reports a verdict per transmitter to the Raspberry Pi.
  *
- * The channel and bandwidth below MUST match csi_recv_slave/main/app_main.c --
+ * The channel and bandwidth below MUST match csi_recv_rx/main/app_main.c --
  * change one only and the boards stop hearing each other with no error message.
  * The MAC no longer has to match: it is derived per board, and the receiver lists
  * both in its own table.
@@ -60,7 +60,7 @@
 /* Keep at upstream's 100 Hz. esp-radar's decoder sizes its window from
    csi_recv_interval (10 ms by default), and below ~33 Hz every window is discarded
    as too small, so the receiver produces no verdicts at all. If this has to drop to
-   50 Hz, set csi_config.csi_recv_interval = 20 in csi_recv_slave to match. */
+   50 Hz, set csi_config.csi_recv_interval = 20 in csi_recv_rx to match. */
 #define CONFIG_SEND_FREQUENCY               100
 
 /* IDF 6.0 renamed this enum. Alias it so the same source builds on 5.x and 6.x. */
@@ -70,11 +70,11 @@
 
 /* This board's own MAC. The last two bytes are replaced at boot with the last two
    of the factory MAC, so one binary gives every transmitter a distinct identity --
-   which is what lets csi_recv_slave register a separate esp-radar peer per board
+   which is what lets csi_recv_rx register a separate esp-radar peer per board
    and attribute each result to the link it arrived on. The board logs the finished
-   MAC at boot; copy that into g_tx_macs[] in csi_recv_slave.
+   MAC at boot; copy that into g_tx_macs[] in csi_recv_rx.
 
-   Consequence: this board is no longer visible to csi_recv_rx, the raw-CSI
+   Consequence: this board is no longer visible to csi_recv_raw, the raw-CSI
    diagnostic build, which still filters on the fixed 1a:00:00:00:00:00. */
 static uint8_t CONFIG_CSI_SEND_MAC[] = {0x1a, 0x00, 0x00, 0x00, 0x00, 0x00};
 

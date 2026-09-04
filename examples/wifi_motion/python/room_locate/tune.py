@@ -16,7 +16,6 @@ Requires a `spots` map in config.json: {"1": [0.66, 0.93], "2": [1.32, 0.93], ..
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import statistics
 from dataclasses import replace
@@ -24,11 +23,10 @@ from dataclasses import replace
 from room_locate import (
     Config,
     Locator,
-    collect_raw,
     excess_wander,
     iter_recording,
     log,
-    measure_baselines,
+    warn_baseline_outliers,
 )
 
 SHARPNESS_GRID = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0]
@@ -36,60 +34,93 @@ STRETCH_GRID = [1.0, 1.2, 1.4, 1.6, 1.8, 2.0]
 GATE_GRID = [0.002, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08]
 
 
-def load_spots(path: str) -> dict[int, tuple[float, float]]:
-    with open(path) as f:
-        raw = json.load(f)
-    if "spots" not in raw:
-        raise SystemExit(
-            "config.json needs a `spots` map, e.g.\n"
-            '  "spots": {"1": [0.66, 0.93], "2": [1.32, 0.93], "3": [1.98, 0.93]}'
-        )
-    return {int(k): (float(v[0]), float(v[1])) for k, v in raw["spots"].items()}
+def measure_baselines(frames, config: Config) -> dict[str, float]:
+    """Median wander per link across a whole empty-room capture.
+
+    Median rather than mean, so an accidental walk-through barely moves it. Lives here
+    rather than in room_locate.py because tuning is the only thing that measures
+    baselines; the locator only ever reads them back out of config.json.
+    """
+    samples: dict[str, list[float]] = {mac: [] for mac in config.tx}
+    for frame in frames:
+        for mac, link in frame.links.items():
+            if link.alive and mac in samples:
+                samples[mac].append(link.wander)
+    out: dict[str, float] = {}
+    for mac, values in samples.items():
+        if values:
+            out[mac] = round(statistics.median(values), 6)
+            log(f"  {mac}  median={out[mac]:.6f}  n={len(values)}")
+        else:
+            out[mac] = 0.0
+            log(f"  {mac}  NO SAMPLES, check that this transmitter is running")
+    return out
 
 
 # ---------------------------------------------------------------- stage one
 
 
-def stage_gate(path: str, config: Config) -> float:
-    """Baselines from the empty room, then the false-occupancy rate at each gate."""
-    log(f"\n=== stage 1: gate, from {path} ===")
-    baselines = measure_baselines(iter_recording(path, config), 10**9, config)
-    config = config.with_baselines(baselines)
+def stage_gate(path: str, config: Config) -> tuple[dict[str, float], float]:
+    """Baselines from the empty room, then the false-occupancy rate at each gate.
 
-    totals = [
-        sum(excess_wander(collect_raw(frame, config), config).values())
-        for frame in iter_recording(path, config)
-    ]
-    if not totals:
+    Returns both, so main does not have to measure the same capture a second time.
+    """
+    log(f"\n=== stage 1: gate, from {path} ===")
+    # Read once. Baselines have to exist before excess can be computed, so this needs
+    # two passes over the frames, but not two passes over the file.
+    frames = list(iter_recording(path, config))
+    if not frames:
         raise SystemExit(f"no usable frames in {path}")
+
+    baselines = measure_baselines(frames, config)
+    config = replace(config, baseline=baselines)
+    warn_baseline_outliers(config)
+
+    totals = [sum(excess_wander(frame, config).values()) for frame in frames]
 
     log(f"\n{len(totals)} empty-room frames. Total excess wander across all links:")
     log(f"  median {statistics.median(totals):.5f}   max {max(totals):.5f}")
     log("\n  gate    false 'occupied'   verdict")
-    best = GATE_GRID[-1]
+    # GATE_GRID is ascending, so the first gate that passes is the lowest one.
+    best = None
     for gate in GATE_GRID:
         rate = sum(1 for t in totals if t >= gate) / len(totals)
         verdict = "too loose" if rate > 0.01 else "ok"
-        if rate <= 0.01 and gate < best:
+        if rate <= 0.01 and best is None:
             best = gate
         log(f"  {gate:<7.3f} {rate * 100:>8.1f}%          {verdict}")
-    log(f"\n  -> lowest gate holding false occupancy under 1%: {best}")
+
+    if best is None:
+        # Reporting the loosest gate as though it had passed is how a contaminated
+        # capture gets tuned against and believed. Say what actually happened.
+        best = GATE_GRID[-1]
+        log(
+            f"\n  -> NO gate in the grid held false occupancy under 1%. Falling back "
+            f"to {best}, the loosest one. This capture was probably not an empty "
+            f"room: check the per-link medians above, re-record, and re-run."
+        )
+    else:
+        log(f"\n  -> lowest gate holding false occupancy under 1%: {best}")
     log("     (lower is more sensitive; if the room reads empty with someone in it, lower it)")
-    return best
+    return baselines, best
 
 
 # ---------------------------------------------------------------- stage two
 
 
-def replay_errors(path: str, config: Config, spots: dict[int, tuple[float, float]]):
-    """Mean error per spot for one config. Returns (overall_mean, per_spot_means)."""
+def replay_errors(frames, config: Config):
+    """Mean error per spot for one config. Returns (overall_mean, per_spot_means).
+
+    Takes already-parsed frames, because the sweep calls this once per grid cell and
+    re-reading the capture for each one made the tuner IO-bound for nothing.
+    """
     locator = Locator(config)
     per_spot: dict[int, list[float]] = {}
-    for frame in iter_recording(path, config):
+    for frame in frames:
         est = locator.update(frame)
-        if frame.spot is None or frame.spot not in spots or not est.occupied:
+        if frame.spot is None or frame.spot not in config.spots or not est.occupied:
             continue
-        tx, ty = spots[frame.spot]
+        tx, ty = config.spots[frame.spot]
         per_spot.setdefault(frame.spot, []).append(math.hypot(est.x - tx, est.y - ty))
     if not per_spot:
         return None, {}
@@ -97,15 +128,21 @@ def replay_errors(path: str, config: Config, spots: dict[int, tuple[float, float
     return statistics.mean(means.values()), means
 
 
-def stage_position(path: str, config: Config, spots: dict[int, tuple[float, float]]):
+def stage_position(path: str, config: Config):
     """Sweep sharpness x stretch. Returns (sharpness, stretch, mean_error, per_spot)."""
     log(f"\n=== stage 2: sharpness and stretch, from {path} ===")
+
+    # Parsed once for the whole sweep. build_frame only depends on config.tx, which
+    # sharpness and stretch do not touch, so the same frames serve every grid cell.
+    frames = list(iter_recording(path, config))
+    if not frames:
+        raise SystemExit(f"no usable frames in {path}")
 
     grid: dict[tuple[float, float], float] = {}
     for sharpness in SHARPNESS_GRID:
         for stretch in STRETCH_GRID:
             mean, _ = replay_errors(
-                path, replace(config, sharpness=sharpness, stretch=stretch), spots
+                frames, replace(config, sharpness=sharpness, stretch=stretch)
             )
             if mean is not None:
                 grid[(sharpness, stretch)] = mean
@@ -132,13 +169,13 @@ def stage_position(path: str, config: Config, spots: dict[int, tuple[float, floa
     log("  ^ sharpness")
 
     mean, per_spot = replay_errors(
-        path, replace(config, sharpness=best[0], stretch=best[1]), spots
+        frames, replace(config, sharpness=best[0], stretch=best[1])
     )
     log(f"\nbest: sharpness={best[0]} stretch={best[1]}  mean error {mean:.2f} m")
     log("\nper-spot error at those settings:")
     log("  spot   true (x, y)      mean error")
     for spot in sorted(per_spot):
-        tx, ty = spots[spot]
+        tx, ty = config.spots[spot]
         log(f"  {spot:<6} ({tx:.2f}, {ty:.2f})    {per_spot[spot]:.2f} m")
     worst = max(per_spot, key=per_spot.get)
     log(f"\n  worst spot: {worst} at {per_spot[worst]:.2f} m. Say why in the writeup.")
@@ -164,13 +201,16 @@ def main() -> None:
     updated = config
 
     if args.gate:
-        baselines = measure_baselines(iter_recording(args.gate, config), 10**9, config)
-        gate = stage_gate(args.gate, config)
+        baselines, gate = stage_gate(args.gate, config)
         updated = replace(updated, baseline=baselines, gate=gate)
 
     if args.position:
-        spots = load_spots(args.config)
-        sharpness, stretch, _, per_spot = stage_position(args.position, updated, spots)
+        if not updated.spots:
+            raise SystemExit(
+                "config.json needs a `spots` map, e.g.\n"
+                '  "spots": {"1": [0.66, 0.93], "2": [1.32, 0.93], "3": [1.98, 0.93]}'
+            )
+        sharpness, stretch, _, per_spot = stage_position(args.position, updated)
         updated = replace(
             updated,
             sharpness=sharpness,

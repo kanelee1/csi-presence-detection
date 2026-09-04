@@ -13,7 +13,7 @@
 */
 
 /*
- * csi_recv_rx -- the receiver / collector half of the wifi_motion experiment.
+ * csi_recv_raw -- the receiver / collector half of the wifi_motion experiment.
  *
  * Listens promiscuously, and for every packet from one of our csi_send_tx boards
  * prints one line of CSV to USB serial. It makes no decisions about presence,
