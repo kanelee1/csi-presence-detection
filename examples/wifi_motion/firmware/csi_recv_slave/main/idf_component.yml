@@ -1,7 +1,0 @@
-## IDF Component Manager Manifest File
-dependencies:
-  idf: ">=5.0"
-  # 0.3.4 is the first version whose multi-peer API (esp_radar_new_peer +
-  # wifi_radar_cb_ex + esp_radar_train_*_ex) is available. Phase 2 does not use it
-  # yet, but Phase 3 does -- see wifi_motion/TASKS.md.
-  esp-radar: ">=0.3.4"
