@@ -132,27 +132,6 @@ Built on the registry component `esp-radar` (`esp_radar_*` API: `esp_radar_wifi_
 - **`wifi_sensing_demo`** — IDF ≥ 5.4 only. Uses the higher-level `esp_wifi_sensing` FSM (create → add AP channel + two fixed peer MACs → register ACTIVE/INACTIVE callbacks → start → optionally `ping_router_start`). Its serial protocol is line-delimited JSON prefixed `HMS:` outbound and `HMSCMD ` inbound, deliberately sharing the console with normal ESP logs; `main/web_serial_monitor.c` and `tools/web_serial_monitor.html` are the two halves and must be changed together. LED behaviour and Web Serial period are Kconfig options in `main/Kconfig.projbuild`.
 - **`connect_rainmaker`** — the radar result reported as RainMaker cloud params (`someone_status`, `move_status`, `move_threshold`, …), with threshold calibration persisted to NVS. Heaviest dependency set: `main/idf_component.yml` pulls six components straight from a pinned esp-rainmaker git SHA, so first build is slow and needs network. Uses a custom `partitions.csv`.
 
-
-## Who you're talking to
-
-Computer science intern, background in fullstack web development (React, JavaScript,
-TypeScript, Node.js). New to: embedded systems, C/C++, Python, Linux, Raspberry Pi,
-microcontrollers, ESP-IDF, FreeRTOS, networking, system design. Struggles with
-information overload and rabbit holes.
-
-Response rules they've asked for:
-
-- Lead with the direct answer in 1 to 3 sentences. Detail after, only if it changes
-  what they should do.
-- Under ~250 words unless they ask for depth or the output is code.
-- Spell out every acronym on first use, every response. "Channel State Information
-  (CSI)", not "CSI".
-- Define jargon in the same sentence you use it.
-- No corporate language. No em dashes. No "it's not X, it's Y" phrasing.
-- Ask before answering when the request depends on project state you don't have, or
-  when hardware you can't verify changes the answer.
-- **Do not write or modify code without explicit approval.** Design and discuss first.
-
 ## The project
 
 Detect and roughly locate one human occupant in a room by measuring how their body
